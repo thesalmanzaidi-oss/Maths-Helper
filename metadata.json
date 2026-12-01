@@ -1,0 +1,6 @@
+{
+  "name": "Maths Helper",
+  "description": "A clean, student-friendly maths helper that solves everyday maths problems step by step with clear explanations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
