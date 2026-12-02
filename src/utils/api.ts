@@ -4,18 +4,34 @@ export interface SolutionStep {
   working: string;
 }
 
-export interface SolveMathsResponse {
+export interface ExtractPageTextResponse {
   ok: true;
-  isMathsProblem: boolean;
-  question: string;
-  steps: SolutionStep[];
-  finalAnswer: string;
+  isMathsPage: boolean;
+  extractedText: string;
 }
 
-export interface ExtractMathsResponse {
+export interface AnalyzedQuestion {
+  number: string;
+  text: string;
+}
+
+export interface AnalyzePageResponse {
   ok: true;
-  hasMathsProblem: boolean;
-  extractedText: string;
+  isMathsContent: boolean;
+  methodSummary: string;
+  methodGuide: string;
+  examples: string[];
+  questions: AnalyzedQuestion[];
+}
+
+export interface SolveQuestionResponse {
+  ok: true;
+  isMathsProblem: boolean;
+  number: string;
+  methodUsed: string;
+  missingDiagramNote: string;
+  steps: SolutionStep[];
+  finalAnswer: string;
 }
 
 export class FriendlyRequestError extends Error {
@@ -116,7 +132,6 @@ async function fetchWithRetry<T>(
         throw new FriendlyRequestError('IMAGE_TOO_LARGE');
       }
 
-      // Do not retry permanent errors (400, 401, 403, 404, 422 / invalid schema)
       if (PERMANENT_HTTP_STATUSES.has(response.status) || data?.retryable === false) {
         throw new FriendlyRequestError('FAILED');
       }
@@ -165,25 +180,41 @@ async function fetchWithRetry<T>(
   throw new FriendlyRequestError('FAILED');
 }
 
-export function extractMathsFromImage(
+export function extractPageText(
   imageBase64: string,
   mimeType: string,
   signal?: AbortSignal,
-): Promise<ExtractMathsResponse> {
-  return fetchWithRetry<ExtractMathsResponse>(
-    '/api/extract-maths',
+): Promise<ExtractPageTextResponse> {
+  return fetchWithRetry<ExtractPageTextResponse>(
+    '/api/extract-page-text',
     { imageBase64, mimeType },
     signal,
   );
 }
 
-export function solveMathsProblem(
-  problem: string,
+export function analyzePageContent(
+  combinedText: string,
   signal?: AbortSignal,
-): Promise<SolveMathsResponse> {
-  return fetchWithRetry<SolveMathsResponse>(
-    '/api/solve-maths',
-    { problem },
+): Promise<AnalyzePageResponse> {
+  return fetchWithRetry<AnalyzePageResponse>(
+    '/api/analyze-page',
+    { combinedText },
+    signal,
+  );
+}
+
+export function solveExerciseQuestion(
+  params: {
+    questionNumber: string;
+    questionText: string;
+    methodGuide?: string;
+    examples?: string[];
+  },
+  signal?: AbortSignal,
+): Promise<SolveQuestionResponse> {
+  return fetchWithRetry<SolveQuestionResponse>(
+    '/api/solve-question',
+    params,
     signal,
   );
 }

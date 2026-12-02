@@ -10,7 +10,13 @@ const __dirname = path.dirname(__filename);
 const PORT = 3000;
 const MODEL_CANDIDATES = ['gemini-2.5-flash', 'gemini-3.1-flash-lite'];
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
-const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/heic',
+  'image/heif',
+]);
 const REQUEST_TIMEOUT_MS = 30000;
 const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
 const PERMANENT_STATUS_CODES = new Set([400, 401, 403, 404]);
@@ -74,11 +80,8 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 function safeParseModelJson<T>(rawText: string): T {
   let cleaned = rawText.trim();
-
-  // Strip markdown code fences such as ```json ... ``` or ``` ... ```
   cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
 
-  // Extract content between the first '{' and the last '}'
   const firstBrace = cleaned.indexOf('{');
   const lastBrace = cleaned.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
@@ -115,7 +118,6 @@ function classifyError(err: unknown): ExtractedErrorInfo {
 
   const message = e?.error?.message || e?.message || String(err);
 
-  // Detect embedded status codes inside SDK error message JSON if status wasn't top-level
   if (status === 500 && typeof message === 'string') {
     const match = message.match(/"code"\s*:\s*(\d{3})/);
     if (match) {
@@ -184,7 +186,6 @@ async function generateWithValidModel(
       lastError = err;
       const info = classifyError(err);
       console.error(`[Maths Helper] Model ${model} failed (${info.httpStatus}):`, info.message);
-      // Try next Flash model candidate on 404 (model unavailable), 429 (per-model quota), or 503 (temporary overload)
       const canFallback =
         (info.httpStatus === 404 || info.httpStatus === 429 || info.httpStatus === 503) &&
         i < MODEL_CANDIDATES.length - 1;
@@ -202,7 +203,8 @@ async function startServer() {
 
   app.use(express.json({ limit: '6mb' }));
 
-  app.post('/api/extract-maths', async (req: Request, res: Response) => {
+  // Step 1: Extract full maths text from a single image (keeping numbering, formulas, tables, labels)
+  app.post('/api/extract-page-text', async (req: Request, res: Response) => {
     try {
       const body = req.body as { imageBase64?: unknown; mimeType?: unknown };
       const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
@@ -248,41 +250,45 @@ async function startServer() {
       };
 
       const textPart = {
-        text: 'Extract ONLY the maths problem text, numbers, equations, or word problem from this image. Ignore all backgrounds, doodles, page numbers, headers, decorations, and unrelated text. Write mathematical expressions in clean plain text so a user can easily read and edit them (e.g., 3/4, x^2, √16). If no maths problem is present in the image, set hasMathsProblem to false and extractedText to an empty string.',
+        text:
+          'Extract the full mathematical text from this image in English. ' +
+          'Keep all question numbering (e.g., 1, 2, Q1(a)), worked examples, rules, formulas, tables, and diagram labels written in text. ' +
+          'Ignore page numbers, running headers, footers, ads, doodles, and decorative elements. ' +
+          'Write mathematical symbols cleanly in plain text (such as √, ², ³, ±, ×, ÷, /, ^, π). ' +
+          'If the image contains no maths content at all, set isMathsPage to false and extractedText to "".',
       };
 
       const response = await generateWithValidModel(ai, {
         contents: { parts: [imagePart, textPart] },
         config: {
           systemInstruction:
-            'You are a precise maths OCR extractor. Extract only the maths problem from the image in English and ignore everything else.',
+            'You are a precise maths textbook OCR extractor. Return only the requested JSON.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              hasMathsProblem: {
+              isMathsPage: {
                 type: Type.BOOLEAN,
-                description:
-                  'True if a maths problem or equation is present in the image, false otherwise.',
+                description: 'True if any maths problems, examples, formulas, or exercises are visible.',
               },
               extractedText: {
                 type: Type.STRING,
-                description: 'Clean editable plain text of the maths problem only.',
+                description: 'Full extracted maths text preserving numbering, formulas, examples, and labels.',
               },
             },
-            required: ['hasMathsProblem', 'extractedText'],
+            required: ['isMathsPage', 'extractedText'],
           },
         },
       });
 
       const rawText = (response.text ?? '').trim();
       const parsed = safeParseModelJson<{
-        hasMathsProblem?: unknown;
+        isMathsPage?: unknown;
         extractedText?: unknown;
       }>(rawText);
 
-      if (typeof parsed.hasMathsProblem !== 'boolean') {
-        console.error('[Maths Helper] Invalid extract schema response:', rawText);
+      if (typeof parsed.isMathsPage !== 'boolean') {
+        console.error('[Maths Helper] Invalid OCR schema response:', rawText);
         res.status(422).json({
           ok: false,
           code: 'INVALID_SCHEMA',
@@ -295,12 +301,12 @@ async function startServer() {
 
       res.json({
         ok: true,
-        hasMathsProblem: parsed.hasMathsProblem,
+        isMathsPage: parsed.isMathsPage,
         extractedText: typeof parsed.extractedText === 'string' ? parsed.extractedText.trim() : '',
       });
     } catch (err) {
       const info = classifyError(err);
-      console.error('[Maths Helper] /api/extract-maths error:', info);
+      console.error('[Maths Helper] /api/extract-page-text error:', info);
       res.status(info.httpStatus).json({
         ok: false,
         code: 'REQUEST_FAILED',
@@ -311,27 +317,28 @@ async function startServer() {
     }
   });
 
-  app.post('/api/solve-maths', async (req: Request, res: Response) => {
+  // Step 2: Analyze extracted text into Worked Examples / Method Guide and Exercise Questions
+  app.post('/api/analyze-page', async (req: Request, res: Response) => {
     try {
-      const body = req.body as { problem?: unknown };
-      const problem = typeof body.problem === 'string' ? body.problem.trim() : '';
+      const body = req.body as { combinedText?: unknown };
+      const combinedText = typeof body.combinedText === 'string' ? body.combinedText.trim() : '';
 
-      if (!problem) {
+      if (!combinedText) {
         res.status(400).json({
           ok: false,
           code: 'EMPTY_INPUT',
           retryable: false,
-          debugMessage: 'Problem text is empty',
+          debugMessage: 'Combined text is empty',
         });
         return;
       }
 
-      if (problem.length > 4000) {
+      if (combinedText.length > 24000) {
         res.status(400).json({
           ok: false,
           code: 'INPUT_TOO_LONG',
           retryable: false,
-          debugMessage: 'Problem text exceeds 4000 characters',
+          debugMessage: 'Input text is too long',
         });
         return;
       }
@@ -350,10 +357,207 @@ async function startServer() {
 
       const response = await generateWithValidModel(ai, {
         contents:
-          `Solve this problem in clear, simple English:\n\n${problem}\n\n` +
-          'Rules:\n' +
-          '- Only solve daily/school-level maths problems (arithmetic, fractions, percentages, ratios, algebra, geometry, simple word problems, basic mean/median/mode, unit conversion). If it is not a maths problem, set isMathsProblem to false, question to the input, steps to [], and finalAnswer to "".\n' +
-          '- Write "working" and "finalAnswer" in clean plain-text maths using standard symbols (such as √, ², ³, ±, ×, ÷, /, ^, π), with NO LaTeX backslashes or $ signs (for example: "x = (-b ± √(b² - 4ac)) / 2a" or "3/4 + 1/2 = 5/4").',
+          `Analyze the following maths textbook/worksheet content:\n\n${combinedText}\n\n` +
+          'Tasks:\n' +
+          '1. Decide if this content is school-level maths (arithmetic, fractions, percentages, ratios, algebra, geometry, word problems, basic statistics, unit conversion). If it is NOT maths, set isMathsContent to false.\n' +
+          '2. Separate any solved Worked Examples / rules / formulas from the unsolved Exercise Questions.\n' +
+          '3. Build a clear "methodSummary" (short 1-3 sentence summary for the user of the method/rules found, or "" if no worked example or rule is present).\n' +
+          '4. Build a detailed "methodGuide" describing the exact steps, formulas, notation, layout, wording style, and level of detail used in the worked examples (or "" if none present).\n' +
+          '5. List each worked example verbatim/cleanly in "examples".\n' +
+          '6. List each unsolved exercise question in "questions" with its "number" (e.g., "1", "2", "Q1(a)") and full "text" in plain Unicode maths.',
+        config: {
+          systemInstruction:
+            'You are a friendly maths tutor analyzing textbook/worksheet pages. Separate worked examples and teaching methods from exercise questions. Return the result strictly as the requested JSON.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              isMathsContent: {
+                type: Type.BOOLEAN,
+                description: 'True if the content is school-level maths.',
+              },
+              methodSummary: {
+                type: Type.STRING,
+                description: 'Short summary of the method/rules learned from worked examples, or empty string if none.',
+              },
+              methodGuide: {
+                type: Type.STRING,
+                description: 'Detailed guide of the steps, formulas, notation, and style of the worked examples, or empty string if none.',
+              },
+              examples: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'List of worked examples found on the page.',
+              },
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    number: {
+                      type: Type.STRING,
+                      description: 'Question label/number such as "1", "2", or "Q1(a)".',
+                    },
+                    text: {
+                      type: Type.STRING,
+                      description: 'Full plain-text statement of the question.',
+                    },
+                  },
+                  required: ['number', 'text'],
+                },
+              },
+            },
+            required: ['isMathsContent', 'methodSummary', 'methodGuide', 'examples', 'questions'],
+          },
+        },
+      });
+
+      const rawText = (response.text ?? '').trim();
+      const parsed = safeParseModelJson<{
+        isMathsContent?: unknown;
+        methodSummary?: unknown;
+        methodGuide?: unknown;
+        examples?: unknown;
+        questions?: unknown;
+      }>(rawText);
+
+      if (typeof parsed.isMathsContent !== 'boolean') {
+        console.error('[Maths Helper] Invalid analyze-page schema response:', rawText);
+        res.status(422).json({
+          ok: false,
+          code: 'INVALID_SCHEMA',
+          retryable: false,
+          debugMessage: 'Unexpected JSON shape from page analyzer',
+          debugResponse: rawText,
+        });
+        return;
+      }
+
+      if (!parsed.isMathsContent) {
+        res.json({
+          ok: true,
+          isMathsContent: false,
+          methodSummary: '',
+          methodGuide: '',
+          examples: [],
+          questions: [],
+        });
+        return;
+      }
+
+      const examples = Array.isArray(parsed.examples)
+        ? parsed.examples.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        : [];
+
+      const questions = Array.isArray(parsed.questions)
+        ? parsed.questions
+            .map((q, idx) => {
+              const obj = (q ?? {}) as { number?: unknown; text?: unknown };
+              const text = typeof obj.text === 'string' ? obj.text.trim() : '';
+              if (!text) return null;
+              const number =
+                typeof obj.number === 'string' && obj.number.trim()
+                  ? obj.number.trim()
+                  : String(idx + 1);
+              return { number, text };
+            })
+            .filter((q): q is { number: string; text: string } => q !== null)
+        : [];
+
+      res.json({
+        ok: true,
+        isMathsContent: true,
+        methodSummary: typeof parsed.methodSummary === 'string' ? parsed.methodSummary.trim() : '',
+        methodGuide: typeof parsed.methodGuide === 'string' ? parsed.methodGuide.trim() : '',
+        examples,
+        questions,
+      });
+    } catch (err) {
+      const info = classifyError(err);
+      console.error('[Maths Helper] /api/analyze-page error:', info);
+      res.status(info.httpStatus).json({
+        ok: false,
+        code: 'REQUEST_FAILED',
+        retryable: info.retryable,
+        debugMessage: info.message,
+        debugDetails: info.details,
+      });
+    }
+  });
+
+  // Step 3: Solve a single question following the learned Method Guide and Worked Examples
+  app.post('/api/solve-question', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        questionNumber?: unknown;
+        questionText?: unknown;
+        methodGuide?: unknown;
+        examples?: unknown;
+      };
+
+      const questionNumber =
+        typeof body.questionNumber === 'string' && body.questionNumber.trim()
+          ? body.questionNumber.trim()
+          : '1';
+      const questionText =
+        typeof body.questionText === 'string' ? body.questionText.trim() : '';
+      const methodGuide =
+        typeof body.methodGuide === 'string' ? body.methodGuide.trim() : '';
+      const examples = Array.isArray(body.examples)
+        ? body.examples.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+        : [];
+
+      if (!questionText) {
+        res.status(400).json({
+          ok: false,
+          code: 'EMPTY_INPUT',
+          retryable: false,
+          debugMessage: 'Question text is empty',
+        });
+        return;
+      }
+
+      if (questionText.length > 4000) {
+        res.status(400).json({
+          ok: false,
+          code: 'INPUT_TOO_LONG',
+          retryable: false,
+          debugMessage: 'Question text exceeds 4000 characters',
+        });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        console.error('[Maths Helper] Missing GEMINI_API_KEY in server environment');
+        res.status(401).json({
+          ok: false,
+          code: 'MISSING_API_KEY',
+          retryable: false,
+          debugMessage: 'GEMINI_API_KEY is not configured on the server',
+        });
+        return;
+      }
+
+      const hasBookMethod = Boolean(methodGuide || examples.length > 0);
+
+      const methodReferenceBlock = hasBookMethod
+        ? `BOOK METHOD GUIDE:\n${methodGuide || 'Follow the worked examples closely.'}\n\n` +
+          (examples.length > 0
+            ? `WORKED EXAMPLES FROM THE PAGE:\n${examples.map((ex, i) => `Example ${i + 1}:\n${ex}`).join('\n\n')}\n\n`
+            : '') +
+          'STRICT RULE: Solve the question using the EXACT same method, sequence of steps, formulas, notation, layout, and wording style shown in the worked examples above. Do not use a different or shortcut method.\n\n'
+        : 'No worked example was provided. Solve using the standard, clear school-level method. State the method used (e.g., "Standard school method").\n\n';
+
+      const response = await generateWithValidModel(ai, {
+        contents:
+          `${methodReferenceBlock}` +
+          `QUESTION TO SOLVE:\nNumber: ${questionNumber}\nText: ${questionText}\n\n` +
+          'Instructions:\n' +
+          '- Only solve school-level maths problems. If this is not a maths problem, set isMathsProblem to false.\n' +
+          '- If the question requires a diagram/figure whose values or labels are missing from the text, do NOT guess—set missingDiagramNote to a polite note explaining exactly what diagram details are missing, leave steps empty, and set finalAnswer to "".\n' +
+          '- Otherwise, set missingDiagramNote to "" and provide clear numbered steps matching the book method (e.g., formula first, then substitution, then simplification, then final answer with units).\n' +
+          '- Write "working" and "finalAnswer" in clean plain-text Unicode maths (√, ², ³, ±, ×, ÷, /, ^, π) with NO LaTeX backslashes or $ signs.',
         config: {
           systemInstruction:
             'You are a friendly maths tutor. Solve only maths problems, step by step, with simple explanations. Return the result strictly as the requested JSON.',
@@ -363,41 +567,38 @@ async function startServer() {
             properties: {
               isMathsProblem: {
                 type: Type.BOOLEAN,
-                description: 'True only if the input is a daily or school-level maths problem.',
+                description: 'True only if the question is a school-level maths problem.',
               },
-              question: {
+              number: {
                 type: Type.STRING,
-                description: 'Clean plain-text statement of the maths question being solved.',
+                description: 'The question number or label.',
+              },
+              methodUsed: {
+                type: Type.STRING,
+                description: 'Short label naming which example or rule this solution follows.',
+              },
+              missingDiagramNote: {
+                type: Type.STRING,
+                description: 'Polite message explaining missing diagram details if unsolvable without a diagram, otherwise empty string.',
               },
               steps: {
                 type: Type.ARRAY,
                 items: {
                   type: Type.OBJECT,
                   properties: {
-                    title: {
-                      type: Type.STRING,
-                      description: 'Short step title in plain English.',
-                    },
-                    explanation: {
-                      type: Type.STRING,
-                      description: 'Short, simple explanation for students in plain English.',
-                    },
-                    working: {
-                      type: Type.STRING,
-                      description:
-                        'Clean plain-text maths working (e.g., "3/4 + 1/2 = 5/4"). No LaTeX backslashes or $ signs.',
-                    },
+                    title: { type: Type.STRING },
+                    explanation: { type: Type.STRING },
+                    working: { type: Type.STRING },
                   },
                   required: ['title', 'explanation', 'working'],
                 },
               },
               finalAnswer: {
                 type: Type.STRING,
-                description:
-                  'Clear final answer in clean plain-text maths (e.g., "4" or "5/4"). No LaTeX backslashes or $ signs.',
+                description: 'Clear final answer in clean plain-text Unicode maths with units if applicable.',
               },
             },
-            required: ['isMathsProblem', 'question', 'steps', 'finalAnswer'],
+            required: ['isMathsProblem', 'number', 'methodUsed', 'missingDiagramNote', 'steps', 'finalAnswer'],
           },
         },
       });
@@ -405,13 +606,15 @@ async function startServer() {
       const rawText = (response.text ?? '').trim();
       const parsed = safeParseModelJson<{
         isMathsProblem?: unknown;
-        question?: unknown;
+        number?: unknown;
+        methodUsed?: unknown;
+        missingDiagramNote?: unknown;
         steps?: unknown;
         finalAnswer?: unknown;
       }>(rawText);
 
       if (typeof parsed.isMathsProblem !== 'boolean') {
-        console.error('[Maths Helper] Invalid solve schema response:', rawText);
+        console.error('[Maths Helper] Invalid solve-question schema response:', rawText);
         res.status(422).json({
           ok: false,
           code: 'INVALID_SCHEMA',
@@ -426,7 +629,30 @@ async function startServer() {
         res.json({
           ok: true,
           isMathsProblem: false,
-          question: problem,
+          number: questionNumber,
+          methodUsed: '',
+          missingDiagramNote: '',
+          steps: [],
+          finalAnswer: '',
+        });
+        return;
+      }
+
+      const missingDiagramNote =
+        typeof parsed.missingDiagramNote === 'string' ? parsed.missingDiagramNote.trim() : '';
+
+      if (missingDiagramNote) {
+        res.json({
+          ok: true,
+          isMathsProblem: true,
+          number: typeof parsed.number === 'string' && parsed.number.trim() ? parsed.number.trim() : questionNumber,
+          methodUsed:
+            typeof parsed.methodUsed === 'string' && parsed.methodUsed.trim()
+              ? parsed.methodUsed.trim()
+              : hasBookMethod
+                ? 'Book example method'
+                : 'Standard school method',
+          missingDiagramNote,
           steps: [],
           finalAnswer: '',
         });
@@ -434,7 +660,7 @@ async function startServer() {
       }
 
       if (!Array.isArray(parsed.steps) || parsed.steps.length === 0) {
-        console.error('[Maths Helper] Missing steps in solve response:', rawText);
+        console.error('[Maths Helper] Missing steps in solve-question response:', rawText);
         res.status(422).json({
           ok: false,
           code: 'INVALID_SCHEMA',
@@ -465,7 +691,7 @@ async function startServer() {
         typeof parsed.finalAnswer === 'string' ? parsed.finalAnswer.trim() : '';
 
       if (!finalAnswer) {
-        console.error('[Maths Helper] Missing finalAnswer in solve response:', rawText);
+        console.error('[Maths Helper] Missing finalAnswer in solve-question response:', rawText);
         res.status(422).json({
           ok: false,
           code: 'INVALID_SCHEMA',
@@ -476,21 +702,26 @@ async function startServer() {
         return;
       }
 
-      const question =
-        typeof parsed.question === 'string' && parsed.question.trim()
-          ? parsed.question.trim()
-          : problem;
-
       res.json({
         ok: true,
         isMathsProblem: true,
-        question,
+        number:
+          typeof parsed.number === 'string' && parsed.number.trim()
+            ? parsed.number.trim()
+            : questionNumber,
+        methodUsed:
+          typeof parsed.methodUsed === 'string' && parsed.methodUsed.trim()
+            ? parsed.methodUsed.trim()
+            : hasBookMethod
+              ? 'Book example method'
+              : 'Standard school method',
+        missingDiagramNote: '',
         steps,
         finalAnswer,
       });
     } catch (err) {
       const info = classifyError(err);
-      console.error('[Maths Helper] /api/solve-maths error:', info);
+      console.error('[Maths Helper] /api/solve-question error:', info);
       res.status(info.httpStatus).json({
         ok: false,
         code: 'REQUEST_FAILED',

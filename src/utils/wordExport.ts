@@ -7,12 +7,18 @@ import {
   ShadingType,
   TextRun,
 } from 'docx';
-import type { SolveMathsResponse } from './api';
+import type { SolveQuestionResponse } from './api';
 
 const FONT_FAMILY = 'Calibri';
 const BODY_SIZE_HALF_PT = 24; // 12 pt
 const HEADING_SIZE_HALF_PT = 28; // 14 pt
 const TITLE_SIZE_HALF_PT = 40; // 20 pt
+
+export interface ExportQuestionItem {
+  number: string;
+  questionText: string;
+  solution: SolveQuestionResponse;
+}
 
 function getTodayIsoDate(): string {
   const now = new Date();
@@ -30,62 +36,160 @@ function getFormattedDisplayDate(): string {
   });
 }
 
-export async function downloadSolutionAsWord(solution: SolveMathsResponse): Promise<void> {
+export async function downloadSolutionsAsWord(params: {
+  methodSummary: string;
+  items: ExportQuestionItem[];
+}): Promise<void> {
   const isoDate = getTodayIsoDate();
   const displayDate = getFormattedDisplayDate();
 
-  const stepParagraphs: Paragraph[] = [];
+  const methodText =
+    params.methodSummary.trim() || 'Standard school-level mathematical method.';
 
-  solution.steps.forEach((step, index) => {
-    stepParagraphs.push(
+  const questionBlocks: Paragraph[] = [];
+
+  params.items.forEach((item, qIdx) => {
+    const { solution } = item;
+
+    questionBlocks.push(
       new Paragraph({
-        spacing: { before: 180, after: 60 },
+        spacing: { before: qIdx === 0 ? 120 : 320, after: 80 },
+        border:
+          qIdx > 0
+            ? {
+                top: {
+                  color: 'E2E8F0',
+                  space: 10,
+                  style: BorderStyle.SINGLE,
+                  size: 6,
+                },
+              }
+            : undefined,
         children: [
           new TextRun({
-            text: `Step ${index + 1}: ${step.title}`,
+            text: `Question ${item.number}: ${item.questionText}`,
             bold: true,
             font: FONT_FAMILY,
-            size: BODY_SIZE_HALF_PT,
+            size: HEADING_SIZE_HALF_PT,
             color: '0F172A',
           }),
         ],
       }),
     );
 
-    if (step.explanation) {
-      stepParagraphs.push(
+    if (solution.methodUsed) {
+      questionBlocks.push(
         new Paragraph({
-          spacing: { after: step.working ? 60 : 120 },
+          spacing: { after: 120 },
           children: [
             new TextRun({
-              text: step.explanation,
+              text: `Method used: ${solution.methodUsed}`,
+              italics: true,
               font: FONT_FAMILY,
-              size: BODY_SIZE_HALF_PT,
-              color: '334155',
+              size: 22, // 11 pt
+              color: '0F766E',
             }),
           ],
         }),
       );
     }
 
-    if (step.working) {
-      const lines = step.working.split('\n').filter((l) => l.trim().length > 0);
-      lines.forEach((line, lineIdx) => {
-        stepParagraphs.push(
+    if (solution.missingDiagramNote) {
+      questionBlocks.push(
+        new Paragraph({
+          spacing: { after: 160 },
+          children: [
+            new TextRun({
+              text: solution.missingDiagramNote,
+              font: FONT_FAMILY,
+              size: BODY_SIZE_HALF_PT,
+              color: '475569',
+            }),
+          ],
+        }),
+      );
+      return;
+    }
+
+    solution.steps.forEach((step, sIdx) => {
+      questionBlocks.push(
+        new Paragraph({
+          spacing: { before: 120, after: 40 },
+          children: [
+            new TextRun({
+              text: `Step ${sIdx + 1}: ${step.title}`,
+              bold: true,
+              font: FONT_FAMILY,
+              size: BODY_SIZE_HALF_PT,
+              color: '0F172A',
+            }),
+          ],
+        }),
+      );
+
+      if (step.explanation) {
+        questionBlocks.push(
           new Paragraph({
-            indent: { left: 360 },
-            spacing: { after: lineIdx === lines.length - 1 ? 140 : 40 },
+            spacing: { after: step.working ? 40 : 100 },
             children: [
               new TextRun({
-                text: line.trim(),
+                text: step.explanation,
                 font: FONT_FAMILY,
                 size: BODY_SIZE_HALF_PT,
-                color: '0F172A',
+                color: '334155',
               }),
             ],
           }),
         );
-      });
+      }
+
+      if (step.working) {
+        const lines = step.working.split('\n').filter((l) => l.trim().length > 0);
+        lines.forEach((line, lineIdx) => {
+          questionBlocks.push(
+            new Paragraph({
+              indent: { left: 360 },
+              spacing: { after: lineIdx === lines.length - 1 ? 100 : 40 },
+              children: [
+                new TextRun({
+                  text: line.trim(),
+                  font: FONT_FAMILY,
+                  size: BODY_SIZE_HALF_PT,
+                  color: '0F172A',
+                }),
+              ],
+            }),
+          );
+        });
+      }
+    });
+
+    if (solution.finalAnswer) {
+      questionBlocks.push(
+        new Paragraph({
+          spacing: { before: 160, after: 140 },
+          shading: {
+            type: ShadingType.CLEAR,
+            color: 'auto',
+            fill: 'E6F4F1',
+          },
+          border: {
+            top: { color: '99F6E4', space: 10, style: BorderStyle.SINGLE, size: 8 },
+            bottom: { color: '99F6E4', space: 10, style: BorderStyle.SINGLE, size: 8 },
+            left: { color: '99F6E4', space: 12, style: BorderStyle.SINGLE, size: 8 },
+            right: { color: '99F6E4', space: 12, style: BorderStyle.SINGLE, size: 8 },
+          },
+          children: [
+            new TextRun({
+              text: `Final Answer: ${solution.finalAnswer}`,
+              bold: true,
+              font: FONT_FAMILY,
+              size: BODY_SIZE_HALF_PT,
+              color: '0F172A',
+            }),
+          ],
+        }),
+      );
     }
   });
 
@@ -103,7 +207,7 @@ export async function downloadSolutionAsWord(solution: SolveMathsResponse): Prom
           },
         },
         children: [
-          // a) Title: "Maths Solution"
+          // Title: "Maths Solution"
           new Paragraph({
             alignment: AlignmentType.LEFT,
             spacing: { after: 80 },
@@ -118,9 +222,9 @@ export async function downloadSolutionAsWord(solution: SolveMathsResponse): Prom
             ],
           }),
 
-          // b) Date
+          // Date
           new Paragraph({
-            spacing: { after: 280 },
+            spacing: { after: 240 },
             border: {
               bottom: {
                 color: 'CBD5E1',
@@ -133,18 +237,18 @@ export async function downloadSolutionAsWord(solution: SolveMathsResponse): Prom
               new TextRun({
                 text: `Date: ${displayDate}`,
                 font: FONT_FAMILY,
-                size: 22, // 11 pt
+                size: 22,
                 color: '64748B',
               }),
             ],
           }),
 
-          // c) The Question
+          // Short "Method used" section
           new Paragraph({
-            spacing: { before: 120, after: 80 },
+            spacing: { before: 100, after: 60 },
             children: [
               new TextRun({
-                text: 'Question',
+                text: 'Method Used',
                 bold: true,
                 font: FONT_FAMILY,
                 size: HEADING_SIZE_HALF_PT,
@@ -153,56 +257,18 @@ export async function downloadSolutionAsWord(solution: SolveMathsResponse): Prom
             ],
           }),
           new Paragraph({
-            spacing: { after: 260 },
+            spacing: { after: 220 },
             children: [
               new TextRun({
-                text: solution.question,
+                text: methodText,
                 font: FONT_FAMILY,
                 size: BODY_SIZE_HALF_PT,
-                color: '1E293B',
+                color: '334155',
               }),
             ],
           }),
 
-          // d) Step-by-step solution
-          new Paragraph({
-            spacing: { before: 80, after: 80 },
-            children: [
-              new TextRun({
-                text: 'Step-by-Step Solution',
-                bold: true,
-                font: FONT_FAMILY,
-                size: HEADING_SIZE_HALF_PT,
-                color: '0F172A',
-              }),
-            ],
-          }),
-          ...stepParagraphs,
-
-          // e) Final Answer in bold inside a shaded box
-          new Paragraph({
-            spacing: { before: 240, after: 120 },
-            shading: {
-              type: ShadingType.CLEAR,
-              color: 'auto',
-              fill: 'E6F4F1',
-            },
-            border: {
-              top: { color: '99F6E4', space: 10, style: BorderStyle.SINGLE, size: 8 },
-              bottom: { color: '99F6E4', space: 10, style: BorderStyle.SINGLE, size: 8 },
-              left: { color: '99F6E4', space: 12, style: BorderStyle.SINGLE, size: 8 },
-              right: { color: '99F6E4', space: 12, style: BorderStyle.SINGLE, size: 8 },
-            },
-            children: [
-              new TextRun({
-                text: `Final Answer: ${solution.finalAnswer}`,
-                bold: true,
-                font: FONT_FAMILY,
-                size: BODY_SIZE_HALF_PT,
-                color: '0F172A',
-              }),
-            ],
-          }),
+          ...questionBlocks,
         ],
       },
     ],

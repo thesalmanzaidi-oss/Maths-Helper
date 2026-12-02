@@ -1,29 +1,43 @@
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
+  BookOpen,
   Check,
   Copy,
+  Crop as CropIcon,
   FileDown,
   ImagePlus,
   Loader2,
+  Plus,
   RotateCcw,
   Sparkles,
   Trash2,
   WifiOff,
-  X,
 } from 'lucide-react';
+import { ImageCropModal } from './components/ImageCropModal';
 import { MathBlock, MathText } from './components/MathText';
 import {
-  extractMathsFromImage,
+  analyzePageContent,
+  extractPageText,
   FriendlyRequestError,
-  solveMathsProblem,
-  type SolveMathsResponse,
+  solveExerciseQuestion,
+  type SolveQuestionResponse,
 } from './utils/api';
-import { downloadSolutionAsWord } from './utils/wordExport';
+import { blobToBase64 } from './utils/cropUtils';
+import { downloadSolutionsAsWord, type ExportQuestionItem } from './utils/wordExport';
 
-const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
-const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
-const ALLOWED_EXTENSIONS = /\.(jpe?g|png|webp)$/i;
+const MAX_IMAGES = 3;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_SOLVE_QUESTIONS = 15;
+const ALLOWED_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/heic',
+  'image/heif',
+]);
+const ALLOWED_EXTENSIONS = /\.(jpe?g|png|webp|heic|heif)$/i;
 
 const EXAMPLE_QUESTIONS = [
   'Solve for x: 2x + 5 = 17',
@@ -31,353 +45,632 @@ const EXAMPLE_QUESTIONS = [
   'A train travels 150 km in 2.5 hours. What is its average speed?',
 ];
 
-interface PendingImage {
-  file: File;
+type AppStage = 'upload' | 'review' | 'solutions';
+
+interface CroppedImageItem {
+  id: string;
+  name: string;
+  originalFile: File;
+  croppedBlob: Blob;
   previewUrl: string;
   mimeType: string;
+  originalSizeLabel: string;
   sizeLabel: string;
 }
 
-type LoadingPhase = 'idle' | 'extracting' | 'solving';
+interface CropSession {
+  mode: 'add' | 'recrop';
+  targetId?: string;
+  file: File;
+  queueIndex: number;
+  queueTotal: number;
+  remainingFiles: File[];
+}
+
+interface ReviewQuestionItem {
+  id: string;
+  number: string;
+  text: string;
+  selected: boolean;
+}
+
+interface QuestionSolveState {
+  id: string;
+  number: string;
+  questionText: string;
+  status: 'pending' | 'solving' | 'done' | 'error';
+  solution?: SolveQuestionResponse;
+  errorMessage?: string;
+  isOfflineError?: boolean;
+}
 
 interface FriendlyErrorState {
   message: string;
   isOffline: boolean;
-  retryTarget: 'extract' | 'solve';
+  action: 'extract_and_analyze' | 'solve_single';
 }
 
 function formatFileSize(bytes: number): string {
-  if (bytes < 1024) {
-    return `${bytes} B`;
-  }
+  if (bytes < 1024) return `${bytes} B`;
   const kb = bytes / 1024;
-  if (kb < 1024) {
-    return `${Math.round(kb)} KB`;
-  }
+  if (kb < 1024) return `${Math.round(kb)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function resolveMimeType(file: File): string | null {
-  if (ALLOWED_MIME_TYPES.has(file.type)) {
-    return file.type;
+  const lowerType = file.type.toLowerCase();
+  if (ALLOWED_MIME_TYPES.has(lowerType)) {
+    return lowerType;
   }
-  if (!file.type && ALLOWED_EXTENSIONS.test(file.name)) {
+  if ((!file.type || file.type === 'application/octet-stream') && ALLOWED_EXTENSIONS.test(file.name)) {
     const lower = file.name.toLowerCase();
     if (lower.endsWith('.png')) return 'image/png';
     if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.heic')) return 'image/heic';
+    if (lower.endsWith('.heif')) return 'image/heif';
     return 'image/jpeg';
   }
   return null;
 }
 
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = result.indexOf(',');
-      if (commaIdx === -1) {
-        reject(new Error('READ_FAILED'));
-        return;
-      }
-      resolve(result.slice(commaIdx + 1));
-    };
-    reader.onerror = () => reject(new Error('READ_FAILED'));
-    reader.readAsDataURL(file);
-  });
+function makeId(): string {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function formatSolutionForCopy(solution: SolveMathsResponse): string {
-  const stepLines = solution.steps.map((step, index) => {
-    const parts = [`Step ${index + 1}: ${step.title}`];
-    if (step.explanation) {
-      parts.push(step.explanation);
+function formatAllSolutionsForCopy(
+  methodSummary: string,
+  items: ExportQuestionItem[],
+): string {
+  const header = [
+    'Maths Solution',
+    `Method Used: ${methodSummary.trim() || 'Standard school method'}`,
+  ];
+
+  const blocks = items.map((item) => {
+    const { solution } = item;
+    if (solution.missingDiagramNote) {
+      return `Question ${item.number}: ${item.questionText}\nMethod used: ${solution.methodUsed}\n${solution.missingDiagramNote}`;
     }
-    if (step.working) {
-      parts.push(step.working);
-    }
-    return parts.join('\n');
+    const stepsText = solution.steps
+      .map((s, idx) => {
+        const lines = [`Step ${idx + 1}: ${s.title}`];
+        if (s.explanation) lines.push(s.explanation);
+        if (s.working) lines.push(s.working);
+        return lines.join('\n');
+      })
+      .join('\n\n');
+
+    return [
+      `Question ${item.number}: ${item.questionText}`,
+      solution.methodUsed ? `Method used: ${solution.methodUsed}` : '',
+      stepsText,
+      `Final Answer: ${solution.finalAnswer}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
   });
 
-  return [
-    `Question: ${solution.question}`,
-    '',
-    ...stepLines,
-    '',
-    `Final Answer: ${solution.finalAnswer}`,
-  ].join('\n\n');
+  return [...header, ...blocks].join('\n\n---\n\n');
 }
 
 export default function App() {
-  const [typedProblem, setTypedProblem] = useState('');
-  const [extractedProblem, setExtractedProblem] = useState('');
-  const [hasExtractedFromImage, setHasExtractedFromImage] = useState(false);
-  const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
+  const [stage, setStage] = useState<AppStage>('upload');
 
-  const [loadingPhase, setLoadingPhase] = useState<LoadingPhase>('idle');
+  // Stage 1 state
+  const [typedProblem, setTypedProblem] = useState('');
+  const [uploadedImages, setUploadedImages] = useState<CroppedImageItem[]>([]);
+  const [cropSession, setCropSession] = useState<CropSession | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
   const [inputNotice, setInputNotice] = useState<string | null>(null);
-  const [errorState, setErrorState] = useState<FriendlyErrorState | null>(null);
-  const [solution, setSolution] = useState<SolveMathsResponse | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [extractStatusText, setExtractStatusText] = useState<string | null>(null);
+  const [stage1Error, setStage1Error] = useState<FriendlyErrorState | null>(null);
+
+  // Stage 2 state (Review)
+  const [methodSummary, setMethodSummary] = useState('');
+  const [methodGuide, setMethodGuide] = useState('');
+  const [workedExamples, setWorkedExamples] = useState<string[]>([]);
+  const [reviewQuestions, setReviewQuestions] = useState<ReviewQuestionItem[]>([]);
+  const [cameFromDirectText, setCameFromDirectText] = useState(false);
+
+  // Stage 3 state (Solutions)
+  const [solveStates, setSolveStates] = useState<QuestionSolveState[]>([]);
+  const [solvingProgress, setSolvingProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
+  const [copiedAll, setCopiedAll] = useState(false);
   const [downloadingWord, setDownloadingWord] = useState(false);
   const [wordError, setWordError] = useState<string | null>(null);
-  const [isDragging, setIsDragging] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
-  const activePreviewUrlRef = useRef<string | null>(null);
+  const previewUrlsRef = useRef<string[]>([]);
 
   useEffect(() => {
-    activePreviewUrlRef.current = pendingImage?.previewUrl ?? null;
-  }, [pendingImage]);
+    previewUrlsRef.current = uploadedImages.map((img) => img.previewUrl);
+  }, [uploadedImages]);
 
   useEffect(() => {
     return () => {
-      if (activePreviewUrlRef.current) {
-        URL.revokeObjectURL(activePreviewUrlRef.current);
-      }
+      previewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
       abortControllerRef.current?.abort();
     };
   }, []);
 
-  const discardPendingImage = () => {
-    setPendingImage((prev) => {
-      if (prev?.previewUrl) {
-        URL.revokeObjectURL(prev.previewUrl);
-      }
-      return null;
+  const discardAllImagesFromMemory = () => {
+    setUploadedImages((prev) => {
+      prev.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+      return [];
     });
+    setCropSession(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
   };
 
-  const handleImageFile = (file: File | undefined) => {
-    if (!file) return;
+  const handleSelectedFiles = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
 
     setInputNotice(null);
-    setErrorState(null);
+    setStage1Error(null);
 
-    const mimeType = resolveMimeType(file);
-    if (!mimeType) {
-      setInputNotice('Please upload a JPG, PNG or WEBP image.');
+    const remainingSlots = MAX_IMAGES - uploadedImages.length;
+    if (remainingSlots <= 0) {
+      setInputNotice(`You can upload up to ${MAX_IMAGES} images at a time.`);
       if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
 
-    if (file.size > MAX_IMAGE_BYTES) {
-      setInputNotice('This image is too large. Please upload an image smaller than 4 MB.');
-      if (fileInputRef.current) fileInputRef.current.value = '';
-      return;
+    const rawFiles = Array.from(fileList);
+    if (rawFiles.length > remainingSlots) {
+      setInputNotice(`You can upload up to ${MAX_IMAGES} images at a time.`);
     }
 
-    discardPendingImage();
-    const previewUrl = URL.createObjectURL(file);
-    setPendingImage({
-      file,
-      previewUrl,
-      mimeType,
-      sizeLabel: formatFileSize(file.size),
+    const candidates = rawFiles.slice(0, remainingSlots);
+    const validFiles: File[] = [];
+
+    for (const file of candidates) {
+      const mimeType = resolveMimeType(file);
+      if (!mimeType) {
+        setInputNotice('Please upload a JPG, PNG, WEBP or HEIC image.');
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        return;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        setInputNotice('This image is too large. Please choose a smaller photo.');
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        return;
+      }
+      validFiles.push(file);
+    }
+
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (validFiles.length === 0) return;
+
+    const [firstFile, ...restFiles] = validFiles;
+    setCropSession({
+      mode: 'add',
+      file: firstFile,
+      queueIndex: 1,
+      queueTotal: validFiles.length,
+      remainingFiles: restFiles,
     });
   };
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
-    handleImageFile(e.target.files?.[0]);
+    handleSelectedFiles(e.target.files);
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragging(false);
-    handleImageFile(e.dataTransfer.files?.[0]);
+    if (!isBusyStage1) {
+      handleSelectedFiles(e.dataTransfer.files);
+    }
   };
 
-  const runImageExtraction = async (image: PendingImage): Promise<string | null> => {
+  const advanceCropQueue = (currentSession: CropSession) => {
+    if (currentSession.remainingFiles.length > 0) {
+      const [nextFile, ...rest] = currentSession.remainingFiles;
+      setCropSession({
+        mode: 'add',
+        file: nextFile,
+        queueIndex: currentSession.queueIndex + 1,
+        queueTotal: currentSession.queueTotal,
+        remainingFiles: rest,
+      });
+    } else {
+      setCropSession(null);
+    }
+  };
+
+  const handleCropComplete = (result: { blob: Blob; previewUrl: string; mimeType: string }) => {
+    if (!cropSession) return;
+
+    if (cropSession.mode === 'recrop' && cropSession.targetId) {
+      setUploadedImages((prev) =>
+        prev.map((item) => {
+          if (item.id !== cropSession.targetId) return item;
+          URL.revokeObjectURL(item.previewUrl);
+          return {
+            ...item,
+            croppedBlob: result.blob,
+            previewUrl: result.previewUrl,
+            mimeType: result.mimeType,
+            sizeLabel: formatFileSize(result.blob.size),
+          };
+        }),
+      );
+      setCropSession(null);
+      return;
+    }
+
+    const newItem: CroppedImageItem = {
+      id: makeId(),
+      name: cropSession.file.name,
+      originalFile: cropSession.file,
+      croppedBlob: result.blob,
+      previewUrl: result.previewUrl,
+      mimeType: result.mimeType,
+      originalSizeLabel: formatFileSize(cropSession.file.size),
+      sizeLabel: formatFileSize(result.blob.size),
+    };
+    setUploadedImages((prev) => [...prev, newItem]);
+    advanceCropQueue(cropSession);
+  };
+
+  const handleCropCancel = () => {
+    if (!cropSession) return;
+    if (cropSession.mode === 'recrop') {
+      setCropSession(null);
+      return;
+    }
+    advanceCropQueue(cropSession);
+  };
+
+  const handleRemoveImage = (id: string) => {
+    setUploadedImages((prev) => {
+      const target = prev.find((i) => i.id === id);
+      if (target) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((i) => i.id !== id);
+    });
+    setInputNotice(null);
+  };
+
+  const handleRecropImage = (item: CroppedImageItem) => {
+    setCropSession({
+      mode: 'recrop',
+      targetId: item.id,
+      file: item.originalFile,
+      queueIndex: 1,
+      queueTotal: 1,
+      remainingFiles: [],
+    });
+  };
+
+  const startSolvingQuestions = async (
+    questionsToSolve: ReviewQuestionItem[],
+    guide: string,
+    examples: string[],
+  ) => {
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    setLoadingPhase('extracting');
-    setInputNotice(null);
-    setErrorState(null);
+    setStage('solutions');
+    setCopiedAll(false);
+    setWordError(null);
 
-    try {
-      const base64 = await fileToBase64(image.file);
-      const result = await extractMathsFromImage(base64, image.mimeType, controller.signal);
+    const initialStates: QuestionSolveState[] = questionsToSolve.map((q) => ({
+      id: q.id,
+      number: q.number,
+      questionText: q.text,
+      status: 'pending',
+    }));
+    setSolveStates(initialStates);
 
-      // Discard image from memory immediately after extraction
-      discardPendingImage();
+    for (let i = 0; i < questionsToSolve.length; i++) {
+      if (controller.signal.aborted) return;
+      const q = questionsToSolve[i];
 
-      if (!result.hasMathsProblem || !result.extractedText.trim()) {
-        setInputNotice('No maths problem was found in the image. Please upload a clearer photo.');
-        return null;
-      }
+      setSolvingProgress({ current: i + 1, total: questionsToSolve.length });
+      setSolveStates((prev) =>
+        prev.map((item) => (item.id === q.id ? { ...item, status: 'solving' } : item)),
+      );
 
-      const cleaned = result.extractedText.trim();
-      setExtractedProblem(cleaned);
-      setHasExtractedFromImage(true);
-      return cleaned;
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return null;
-      }
+      try {
+        const result = await solveExerciseQuestion(
+          {
+            questionNumber: q.number,
+            questionText: q.text,
+            methodGuide: guide,
+            examples,
+          },
+          controller.signal,
+        );
 
-      if (err instanceof FriendlyRequestError) {
-        if (err.kind === 'INVALID_IMAGE') {
-          discardPendingImage();
-          setInputNotice('Please upload a JPG, PNG or WEBP image.');
-          return null;
+        setSolveStates((prev) =>
+          prev.map((item) =>
+            item.id === q.id ? { ...item, status: 'done', solution: result } : item,
+          ),
+        );
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
         }
-        if (err.kind === 'IMAGE_TOO_LARGE') {
-          discardPendingImage();
-          setInputNotice('This image is too large. Please upload an image smaller than 4 MB.');
-          return null;
-        }
-        if (err.kind === 'OFFLINE') {
-          setErrorState({
-            message: 'You seem to be offline. Please check your connection.',
-            isOffline: true,
-            retryTarget: 'extract',
-          });
-          return null;
-        }
-      }
+        const isOffline =
+          err instanceof FriendlyRequestError && err.kind === 'OFFLINE';
 
-      setErrorState({
-        message: 'Something went wrong. Please try again in a moment.',
-        isOffline: false,
-        retryTarget: 'extract',
-      });
-      return null;
-    } finally {
-      setLoadingPhase('idle');
+        setSolveStates((prev) =>
+          prev.map((item) =>
+            item.id === q.id
+              ? {
+                  ...item,
+                  status: 'error',
+                  isOfflineError: isOffline,
+                  errorMessage: isOffline
+                    ? 'You seem to be offline. Please check your connection.'
+                    : 'Something went wrong. Please try again in a moment.',
+                }
+              : item,
+          ),
+        );
+      }
     }
+
+    setSolvingProgress(null);
   };
 
-  const runSolve = async (combinedProblem: string) => {
-    abortControllerRef.current?.abort();
+  const handleRetrySingleQuestion = async (qId: string) => {
+    const target = solveStates.find((s) => s.id === qId);
+    if (!target || target.status === 'solving') return;
+
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    setLoadingPhase('solving');
-    setInputNotice(null);
-    setErrorState(null);
-    setWordError(null);
+    setSolveStates((prev) =>
+      prev.map((item) =>
+        item.id === qId
+          ? { ...item, status: 'solving', errorMessage: undefined, isOfflineError: false }
+          : item,
+      ),
+    );
 
     try {
-      const result = await solveMathsProblem(combinedProblem, controller.signal);
-      setSolution(result);
+      const result = await solveExerciseQuestion(
+        {
+          questionNumber: target.number,
+          questionText: target.questionText,
+          methodGuide,
+          examples: workedExamples,
+        },
+        controller.signal,
+      );
+
+      setSolveStates((prev) =>
+        prev.map((item) =>
+          item.id === qId ? { ...item, status: 'done', solution: result } : item,
+        ),
+      );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
+      const isOffline =
+        err instanceof FriendlyRequestError && err.kind === 'OFFLINE';
 
-      if (err instanceof FriendlyRequestError && err.kind === 'OFFLINE') {
-        setErrorState({
-          message: 'You seem to be offline. Please check your connection.',
-          isOffline: true,
-          retryTarget: 'solve',
-        });
-        return;
-      }
-
-      setErrorState({
-        message: 'Something went wrong. Please try again in a moment.',
-        isOffline: false,
-        retryTarget: 'solve',
-      });
-    } finally {
-      setLoadingPhase('idle');
+      setSolveStates((prev) =>
+        prev.map((item) =>
+          item.id === qId
+            ? {
+                ...item,
+                status: 'error',
+                isOfflineError: isOffline,
+                errorMessage: isOffline
+                  ? 'You seem to be offline. Please check your connection.'
+                  : 'Something went wrong. Please try again in a moment.',
+              }
+            : item,
+        ),
+      );
     }
   };
 
-  const handleSolveClick = async () => {
-    if (loadingPhase !== 'idle') return;
+  const handlePrimaryStage1Action = async () => {
+    if (extractStatusText) return;
 
     setInputNotice(null);
-    setErrorState(null);
-    setWordError(null);
+    setStage1Error(null);
 
-    let currentExtracted = extractedProblem.trim();
+    const hasImages = uploadedImages.length > 0;
+    const trimmedTyped = typedProblem.trim();
 
-    if (pendingImage) {
-      const extracted = await runImageExtraction(pendingImage);
-      if (!extracted) {
-        return;
-      }
-      currentExtracted = extracted;
-    }
-
-    const combined = [typedProblem.trim(), currentExtracted].filter(Boolean).join('\n\n');
-    if (!combined) {
+    if (!hasImages && !trimmedTyped) {
       setInputNotice('Please type a problem or upload an image first.');
       return;
     }
 
-    await runSolve(combined);
-  };
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
-  const handleExtractOnly = async () => {
-    if (!pendingImage || loadingPhase !== 'idle') return;
-    await runImageExtraction(pendingImage);
-  };
+    try {
+      const extractedSegments: string[] = [];
 
-  const handleTryAgain = async () => {
-    if (loadingPhase !== 'idle') return;
+      if (hasImages) {
+        for (let i = 0; i < uploadedImages.length; i++) {
+          const imgItem = uploadedImages[i];
+          setExtractStatusText(
+            uploadedImages.length > 1
+              ? `Reading page ${i + 1} of ${uploadedImages.length}...`
+              : 'Preparing your solution...',
+          );
 
-    if (errorState?.retryTarget === 'extract' && pendingImage) {
-      await runImageExtraction(pendingImage);
-      return;
+          const base64 = await blobToBase64(imgItem.croppedBlob);
+          const ocrResult = await extractPageText(base64, imgItem.mimeType, controller.signal);
+
+          if (ocrResult.isMathsPage && ocrResult.extractedText.trim()) {
+            extractedSegments.push(ocrResult.extractedText.trim());
+          }
+        }
+
+        // Immediately discard all original & cropped images from memory after extraction
+        discardAllImagesFromMemory();
+
+        if (extractedSegments.length === 0 && !trimmedTyped) {
+          setExtractStatusText(null);
+          setInputNotice(
+            'No maths problem was found in the image. Please upload a clearer photo.',
+          );
+          return;
+        }
+      }
+
+      const combinedText = [trimmedTyped, ...extractedSegments].filter(Boolean).join('\n\n');
+
+      setExtractStatusText('Preparing your solution...');
+      const analysis = await analyzePageContent(combinedText, controller.signal);
+      setExtractStatusText(null);
+
+      if (!analysis.isMathsContent) {
+        setInputNotice('I can only help with maths problems.');
+        return;
+      }
+
+      if (analysis.questions.length === 0) {
+        setInputNotice(
+          hasImages
+            ? 'No exercise questions were found. Please upload a clearer photo or crop the exercise.'
+            : 'I can only help with maths problems.',
+        );
+        return;
+      }
+
+      const mappedQuestions: ReviewQuestionItem[] = analysis.questions.map((q, idx) => ({
+        id: makeId(),
+        number: q.number || String(idx + 1),
+        text: q.text,
+        selected: true,
+      }));
+
+      setMethodSummary(analysis.methodSummary);
+      setMethodGuide(analysis.methodGuide);
+      setWorkedExamples(analysis.examples);
+      setReviewQuestions(mappedQuestions);
+
+      // Fast direct path when user only typed a single question with no worked examples
+      if (
+        !hasImages &&
+        analysis.examples.length === 0 &&
+        mappedQuestions.length === 1
+      ) {
+        setCameFromDirectText(true);
+        await startSolvingQuestions(mappedQuestions, '', []);
+        return;
+      }
+
+      setCameFromDirectText(false);
+      setStage('review');
+    } catch (err) {
+      setExtractStatusText(null);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+
+      const isOffline =
+        err instanceof FriendlyRequestError && err.kind === 'OFFLINE';
+
+      setStage1Error({
+        message: isOffline
+          ? 'You seem to be offline. Please check your connection.'
+          : 'Something went wrong. Please try again in a moment.',
+        isOffline,
+        action: hasImages ? 'extract_and_analyze' : 'solve_single',
+      });
     }
+  };
 
-    await handleSolveClick();
+  const handleSolveSelectedFromReview = async () => {
+    const selected = reviewQuestions.filter((q) => q.selected && q.text.trim().length > 0);
+    if (selected.length === 0 || selected.length > MAX_SOLVE_QUESTIONS) return;
+    setCameFromDirectText(false);
+    await startSolvingQuestions(selected, methodGuide, workedExamples);
   };
 
   const handleClearAll = () => {
     abortControllerRef.current?.abort();
-    discardPendingImage();
+    discardAllImagesFromMemory();
     setTypedProblem('');
-    setExtractedProblem('');
-    setHasExtractedFromImage(false);
-    setLoadingPhase('idle');
     setInputNotice(null);
-    setErrorState(null);
-    setSolution(null);
-    setCopied(false);
+    setExtractStatusText(null);
+    setStage1Error(null);
+    setMethodSummary('');
+    setMethodGuide('');
+    setWorkedExamples([]);
+    setReviewQuestions([]);
+    setSolveStates([]);
+    setSolvingProgress(null);
+    setCopiedAll(false);
     setWordError(null);
+    setCameFromDirectText(false);
+    setStage('upload');
   };
 
-  const handleCopySolution = async () => {
-    if (!solution) return;
+  const solvedItemsForExport: ExportQuestionItem[] = solveStates
+    .filter(
+      (s): s is QuestionSolveState & { solution: SolveQuestionResponse } =>
+        s.status === 'done' && Boolean(s.solution) && Boolean(s.solution?.isMathsProblem),
+    )
+    .map((s) => ({
+      number: s.solution.number || s.number,
+      questionText: s.questionText,
+      solution: s.solution,
+    }));
+
+  const handleCopyAll = async () => {
+    if (solvedItemsForExport.length === 0) return;
     try {
-      await navigator.clipboard.writeText(formatSolutionForCopy(solution));
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      await navigator.clipboard.writeText(
+        formatAllSolutionsForCopy(methodSummary, solvedItemsForExport),
+      );
+      setCopiedAll(true);
+      setTimeout(() => setCopiedAll(false), 2000);
     } catch {
       // Ignore clipboard failure silently
     }
   };
 
   const handleDownloadWord = async () => {
-    if (!solution || downloadingWord) return;
+    if (solvedItemsForExport.length === 0 || downloadingWord) return;
     setDownloadingWord(true);
     setWordError(null);
     try {
-      await downloadSolutionAsWord(solution);
-    } catch {
+      await downloadSolutionsAsWord({
+        methodSummary,
+        items: solvedItemsForExport,
+      });
+    } catch (err) {
+      console.error('[Maths Helper] Word generation failed:', err);
       setWordError('Could not create the file. Please try again.');
     } finally {
       setDownloadingWord(false);
     }
   };
 
-  const isBusy = loadingPhase !== 'idle';
-  const hasAnyContent =
+  const isBusyStage1 = Boolean(extractStatusText);
+  const selectedReviewCount = reviewQuestions.filter(
+    (q) => q.selected && q.text.trim().length > 0,
+  ).length;
+  const tooManySelected = selectedReviewCount > MAX_SOLVE_QUESTIONS;
+
+  const hasAnyResettableState =
+    stage !== 'upload' ||
     Boolean(typedProblem.trim()) ||
-    Boolean(extractedProblem.trim()) ||
-    Boolean(pendingImage) ||
-    Boolean(solution) ||
-    Boolean(errorState) ||
-    Boolean(inputNotice);
+    uploadedImages.length > 0 ||
+    Boolean(inputNotice) ||
+    Boolean(stage1Error);
 
   return (
     <div className="min-h-screen bg-[#F7FAFC] text-slate-900 flex flex-col">
@@ -396,7 +689,7 @@ export default function App() {
             </span>
           </div>
 
-          {hasAnyContent && (
+          {hasAnyResettableState && (
             <button
               type="button"
               onClick={handleClearAll}
@@ -411,400 +704,675 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 py-6 sm:py-10 space-y-6">
-        {/* Intro */}
-        <section className="space-y-1.5">
-          <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
-            Step-by-step maths solutions
-          </h1>
-          <p className="text-slate-600 text-base leading-relaxed">
-            Type a maths problem or upload a photo to get clear explanations and download the solution as a Word document.
-          </p>
-        </section>
+        {/* Clean 3-Stage Stepper */}
+        <nav aria-label="Workflow steps" className="flex flex-wrap items-center gap-2 text-sm">
+          <span
+            className={
+              stage === 'upload'
+                ? 'font-semibold text-teal-700'
+                : 'text-slate-500'
+            }
+          >
+            1. Upload &amp; Crop
+          </span>
+          <span className="text-slate-300" aria-hidden="true">
+            /
+          </span>
+          <span
+            className={
+              stage === 'review'
+                ? 'font-semibold text-teal-700'
+                : 'text-slate-500'
+            }
+          >
+            2. Review Method &amp; Questions
+          </span>
+          <span className="text-slate-300" aria-hidden="true">
+            /
+          </span>
+          <span
+            className={
+              stage === 'solutions'
+                ? 'font-semibold text-teal-700'
+                : 'text-slate-500'
+            }
+          >
+            3. Solutions
+          </span>
+        </nav>
 
-        {/* Input Card */}
-        <section
-          aria-label="Maths problem input"
-          className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-5"
-        >
-          <div className="flex items-center justify-between gap-3">
-            <label
-              htmlFor="maths-problem-input"
-              className="font-display font-semibold text-base text-slate-900"
+        {/* STAGE 1: UPLOAD & CROP */}
+        {stage === 'upload' && (
+          <>
+            <section className="space-y-1.5">
+              <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
+                Learn the book&apos;s method &amp; solve step by step
+              </h1>
+              <p className="text-slate-600 text-base leading-relaxed">
+                Upload photos of worked examples and exercise pages (up to 3 images), or type any maths question below.
+              </p>
+            </section>
+
+            <section
+              aria-label="Maths problem input"
+              className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-5"
             >
-              Your Maths Problem
-            </label>
-          </div>
-
-          {/* Primary Textarea */}
-          <div>
-            <textarea
-              id="maths-problem-input"
-              value={typedProblem}
-              onChange={(e) => {
-                setTypedProblem(e.target.value);
-                if (inputNotice) setInputNotice(null);
-              }}
-              placeholder="Type a maths problem here (for example: 3/4 + 2/5, 2x + 5 = 17, or a word problem)"
-              rows={4}
-              disabled={isBusy}
-              className="w-full rounded-xl border border-slate-200 bg-slate-50/50 px-4 py-3.5 text-base sm:text-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 transition-colors resize-y disabled:opacity-60"
-            />
-          </div>
-
-          {/* 3 Example Questions */}
-          <div className="space-y-2">
-            <p className="text-xs font-medium text-slate-500">Try an example:</p>
-            <div className="flex flex-wrap gap-2">
-              {EXAMPLE_QUESTIONS.map((example) => (
-                <button
-                  key={example}
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => {
-                    setTypedProblem(example);
-                    setInputNotice(null);
-                    setErrorState(null);
-                  }}
-                  className="text-left text-sm text-slate-700 bg-slate-100 hover:bg-teal-50 hover:text-teal-800 border border-slate-200/80 hover:border-teal-200 rounded-lg px-3 py-2 transition-colors cursor-pointer disabled:opacity-50"
+              <div className="space-y-2">
+                <label
+                  htmlFor="maths-problem-input"
+                  className="block font-display font-semibold text-base text-slate-900"
                 >
-                  {example}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Image Upload Section */}
-          <div className="pt-1 border-t border-slate-100 space-y-3">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/jpeg,image/png,image/webp"
-              onChange={handleFileChange}
-              className="sr-only"
-              id="maths-image-upload"
-              disabled={isBusy}
-            />
-
-            {!pendingImage ? (
-              <div
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  if (!isBusy) setIsDragging(true);
-                }}
-                onDragLeave={() => setIsDragging(false)}
-                onDrop={handleDrop}
-                className={`rounded-xl border border-dashed transition-colors p-4 flex flex-col sm:flex-row items-center justify-between gap-3 ${
-                  isDragging
-                    ? 'border-teal-600 bg-teal-50/60'
-                    : 'border-slate-300 bg-slate-50/40 hover:bg-slate-50'
-                }`}
-              >
-                <div className="flex items-center gap-3 text-center sm:text-left">
-                  <div className="w-10 h-10 rounded-lg bg-teal-50 text-teal-700 flex items-center justify-center shrink-0">
-                    <ImagePlus className="w-5 h-5" aria-hidden="true" />
-                  </div>
-                  <div>
-                    <p className="text-sm font-medium text-slate-800">
-                      Upload a photo of a maths problem
-                    </p>
-                    <p className="text-xs text-slate-500">
-                      JPG, PNG or WEBP · Max 4 MB
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => fileInputRef.current?.click()}
-                  className="w-full sm:w-auto min-h-[44px] px-4 py-2 text-sm font-medium text-teal-700 bg-white border border-teal-200 hover:bg-teal-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                >
-                  Choose Image
-                </button>
-              </div>
-            ) : (
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <img
-                    src={pendingImage.previewUrl}
-                    alt="Uploaded maths problem preview"
-                    className="w-16 h-16 rounded-lg object-cover border border-slate-200 bg-white shrink-0"
-                  />
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-900 truncate max-w-[200px] sm:max-w-[280px]">
-                      {pendingImage.file.name}
-                    </p>
-                    <p className="text-xs text-slate-500 font-mono-nums">
-                      {pendingImage.sizeLabel} · Ready to extract text
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={handleExtractOnly}
-                    className="min-h-[40px] px-3.5 py-2 text-sm font-medium text-teal-700 bg-white border border-teal-200 hover:bg-teal-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                  >
-                    Extract Text
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={discardPendingImage}
-                    aria-label="Remove uploaded image"
-                    className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                  >
-                    <Trash2 className="w-4 h-4" aria-hidden="true" />
-                    <span>Remove</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Editable Extracted Text Box */}
-            {hasExtractedFromImage && (
-              <div className="rounded-xl bg-teal-50/50 border border-teal-200/80 p-4 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="extracted-problem-input"
-                    className="text-sm font-semibold text-teal-900"
-                  >
-                    Extracted from image (edit if needed)
-                  </label>
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => {
-                      setExtractedProblem('');
-                      setHasExtractedFromImage(false);
-                    }}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 px-2 py-1 rounded hover:bg-white/80 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Remove</span>
-                  </button>
-                </div>
+                  Type a Maths Problem (Optional if uploading photos)
+                </label>
                 <textarea
-                  id="extracted-problem-input"
-                  value={extractedProblem}
-                  onChange={(e) => setExtractedProblem(e.target.value)}
-                  rows={3}
-                  disabled={isBusy}
-                  className="w-full rounded-lg border border-teal-200 bg-white px-3.5 py-2.5 text-base text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 resize-y"
+                  id="maths-problem-input"
+                  value={typedProblem}
+                  onChange={(e) => {
+                    setTypedProblem(e.target.value);
+                    if (inputNotice) setInputNotice(null);
+                  }}
+                  placeholder="Type a question here (for example: 3/4 + 2/5, 2x + 5 = 17, or paste exercise questions)"
+                  rows={4}
+                  disabled={isBusyStage1}
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50/50 px-4 py-3.5 text-base sm:text-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 transition-colors resize-y disabled:opacity-60"
                 />
-                <p className="text-xs text-teal-800/80">
-                  Original image cleared from memory. Only this text will be used to solve.
-                </p>
               </div>
-            )}
-          </div>
 
-          {/* Friendly Validation / Input Notice */}
-          {inputNotice && (
-            <div
-              role="alert"
-              className="flex items-start gap-2.5 rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-900"
-            >
-              <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
-              <p className="leading-relaxed">{inputNotice}</p>
-            </div>
-          )}
-
-          {/* Primary Action Row */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 pt-1">
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={handleSolveClick}
-              className="flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 hover:bg-teal-700 active:bg-teal-800 text-white font-display font-semibold text-base px-6 py-3 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed"
-            >
-              {isBusy ? (
-                <>
-                  <Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" />
-                  <span>Preparing your solution...</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-5 h-5" aria-hidden="true" />
-                  <span>Solve</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleClearAll}
-              className="min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium text-base px-5 py-3 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <RotateCcw className="w-4 h-4" aria-hidden="true" />
-              <span>Clear</span>
-            </button>
-          </div>
-        </section>
-
-        {/* Loading Card */}
-        {isBusy && (
-          <section
-            aria-live="polite"
-            className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 shadow-xs flex flex-col items-center justify-center text-center gap-3"
-          >
-            <Loader2 className="w-7 h-7 text-teal-600 animate-spin" aria-hidden="true" />
-            <p className="font-display font-semibold text-lg text-slate-900">
-              Preparing your solution...
-            </p>
-            <p className="text-sm text-slate-500">
-              {loadingPhase === 'extracting'
-                ? 'Reading the maths problem from your image'
-                : 'Writing clear step-by-step explanations'}
-            </p>
-          </section>
-        )}
-
-        {/* Friendly Error Card */}
-        {!isBusy && errorState && (
-          <section
-            role="alert"
-            className="bg-white border border-red-200 rounded-2xl p-6 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
-          >
-            <div className="flex items-start gap-3">
-              {errorState.isOffline ? (
-                <WifiOff className="w-6 h-6 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
-              ) : (
-                <AlertCircle className="w-6 h-6 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
-              )}
-              <div className="space-y-1">
-                <p className="font-display font-semibold text-base text-slate-900">
-                  {errorState.message}
-                </p>
-                <p className="text-sm text-slate-600">
-                  Your input is still saved above.
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleTryAgain}
-              className="min-h-[44px] px-5 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-medium text-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Try Again
-            </button>
-          </section>
-        )}
-
-        {/* Solution Card */}
-        {!isBusy && !errorState && solution && (
-          <section
-            aria-label="Maths solution"
-            className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-7 shadow-xs space-y-6"
-          >
-            {!solution.isMathsProblem ? (
-              <div className="flex items-start gap-3 py-2">
-                <AlertCircle className="w-6 h-6 text-teal-600 shrink-0 mt-0.5" aria-hidden="true" />
-                <div className="space-y-1">
-                  <h2 className="font-display font-semibold text-lg text-slate-900">
-                    I can only help with maths problems.
-                  </h2>
-                  <p className="text-sm text-slate-600">
-                    Please enter an arithmetic, fraction, percentage, ratio, algebra, geometry, or word problem.
-                  </p>
+              {/* 3 Example Questions */}
+              <div className="space-y-2">
+                <p className="text-xs font-medium text-slate-500">Try an example:</p>
+                <div className="flex flex-wrap gap-2">
+                  {EXAMPLE_QUESTIONS.map((example) => (
+                    <button
+                      key={example}
+                      type="button"
+                      disabled={isBusyStage1}
+                      onClick={() => {
+                        setTypedProblem(example);
+                        setInputNotice(null);
+                        setStage1Error(null);
+                      }}
+                      className="text-left text-sm text-slate-700 bg-slate-100 hover:bg-teal-50 hover:text-teal-800 border border-slate-200/80 hover:border-teal-200 rounded-lg px-3 py-2 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {example}
+                    </button>
+                  ))}
                 </div>
               </div>
-            ) : (
-              <>
-                <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
-                  <h2 className="font-display font-bold text-xl text-slate-900">
-                    Step-by-Step Solution
-                  </h2>
 
-                  <button
-                    type="button"
-                    onClick={handleCopySolution}
-                    className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              {/* Multi-Image Upload Section */}
+              <div className="pt-2 border-t border-slate-100 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-display font-semibold text-sm text-slate-900">
+                    Upload Textbook or Worksheet Photos
+                  </p>
+                  <span className="text-xs text-slate-500 font-mono-nums">
+                    {uploadedImages.length} / {MAX_IMAGES} images
+                  </span>
+                </div>
+
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif"
+                  onChange={handleFileChange}
+                  className="sr-only"
+                  id="maths-image-upload"
+                  disabled={isBusyStage1 || uploadedImages.length >= MAX_IMAGES}
+                />
+
+                {uploadedImages.length < MAX_IMAGES && (
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      if (!isBusyStage1) setIsDragging(true);
+                    }}
+                    onDragLeave={() => setIsDragging(false)}
+                    onDrop={handleDrop}
+                    className={`rounded-xl border border-dashed transition-colors p-4 flex flex-col sm:flex-row items-center justify-between gap-3 ${
+                      isDragging
+                        ? 'border-teal-600 bg-teal-50/60'
+                        : 'border-slate-300 bg-slate-50/40 hover:bg-slate-50'
+                    }`}
                   >
-                    {copied ? (
-                      <>
-                        <Check className="w-4 h-4 text-teal-600" aria-hidden="true" />
-                        <span className="text-teal-700">Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-4 h-4" aria-hidden="true" />
-                        <span>Copy solution</span>
-                      </>
-                    )}
-                  </button>
+                    <div className="flex items-center gap-3 text-center sm:text-left">
+                      <div className="w-10 h-10 rounded-lg bg-teal-50 text-teal-700 flex items-center justify-center shrink-0">
+                        <ImagePlus className="w-5 h-5" aria-hidden="true" />
+                      </div>
+                      <div>
+                        <p className="text-sm font-medium text-slate-800">
+                          Upload example &amp; exercise pages (up to 3)
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          JPG, PNG, WEBP or HEIC · Up to 20 MB · Auto-resized &amp; cropped
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={isBusyStage1}
+                      onClick={() => fileInputRef.current?.click()}
+                      className="w-full sm:w-auto min-h-[44px] px-4 py-2 text-sm font-medium text-teal-700 bg-white border border-teal-200 hover:bg-teal-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      Choose Image{uploadedImages.length > 0 ? 's' : ''}
+                    </button>
+                  </div>
+                )}
+
+                {/* Cropped Image Previews with Re-crop & Remove */}
+                {uploadedImages.length > 0 && (
+                  <ul className="space-y-2.5">
+                    {uploadedImages.map((item, idx) => (
+                      <li
+                        key={item.id}
+                        className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <img
+                            src={item.previewUrl}
+                            alt={`Cropped page ${idx + 1} preview`}
+                            className="w-16 h-16 rounded-lg object-cover border border-slate-200 bg-white shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium text-slate-900 truncate max-w-[180px] sm:max-w-[260px]">
+                              Page {idx + 1}: {item.name}
+                            </p>
+                            <p className="text-xs text-teal-700 font-mono-nums">
+                              Image optimized automatically · {item.originalSizeLabel} → {item.sizeLabel}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isBusyStage1}
+                            onClick={() => handleRecropImage(item)}
+                            className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-teal-700 bg-white border border-teal-200 hover:bg-teal-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                          >
+                            <CropIcon className="w-4 h-4" aria-hidden="true" />
+                            <span>Re-crop</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusyStage1}
+                            onClick={() => handleRemoveImage(item.id)}
+                            className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-4 h-4" aria-hidden="true" />
+                            <span>Remove</span>
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {/* Validation Notice */}
+              {inputNotice && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-900"
+                >
+                  <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  <p className="leading-relaxed">{inputNotice}</p>
+                </div>
+              )}
+
+              {/* Primary Action Row */}
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  disabled={isBusyStage1}
+                  onClick={handlePrimaryStage1Action}
+                  className="flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 hover:bg-teal-700 active:bg-teal-800 text-white font-display font-semibold text-base px-6 py-3 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed"
+                >
+                  {isBusyStage1 ? (
+                    <>
+                      <Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" />
+                      <span>{extractStatusText}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-5 h-5" aria-hidden="true" />
+                      <span>
+                        {uploadedImages.length > 0 ? 'Extract & Review' : 'Solve'}
+                      </span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleClearAll}
+                  className="min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium text-base px-5 py-3 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                  <span>Clear</span>
+                </button>
+              </div>
+            </section>
+
+            {/* Stage 1 Friendly Error */}
+            {!isBusyStage1 && stage1Error && (
+              <section
+                role="alert"
+                className="bg-white border border-red-200 rounded-2xl p-6 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
+              >
+                <div className="flex items-start gap-3">
+                  {stage1Error.isOffline ? (
+                    <WifiOff className="w-6 h-6 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  ) : (
+                    <AlertCircle className="w-6 h-6 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  )}
+                  <div className="space-y-1">
+                    <p className="font-display font-semibold text-base text-slate-900">
+                      {stage1Error.message}
+                    </p>
+                    <p className="text-sm text-slate-600">
+                      Your input is still saved above.
+                    </p>
+                  </div>
                 </div>
 
-                {/* Question */}
-                <div className="rounded-xl bg-slate-50 border border-slate-200/70 px-4 py-3 space-y-1">
-                  <p className="text-xs font-semibold text-slate-500">Question</p>
-                  <p className="text-base font-medium text-slate-900 leading-relaxed">
-                    <MathText text={solution.question} />
+                <button
+                  type="button"
+                  onClick={handlePrimaryStage1Action}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-medium text-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Try Again
+                </button>
+              </section>
+            )}
+          </>
+        )}
+
+        {/* STAGE 2: REVIEW METHOD & EXERCISE QUESTIONS */}
+        {stage === 'review' && (
+          <section className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+                  Review method &amp; questions
+                </h1>
+                <p className="text-slate-600 text-sm sm:text-base mt-1">
+                  Check the method learned from your pages and choose which questions to solve.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setStage('upload')}
+                className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+                <span>Back</span>
+              </button>
+            </div>
+
+            {/* Method Learned Card */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-3">
+              <div className="flex items-center gap-2.5">
+                <BookOpen className="w-5 h-5 text-teal-600 shrink-0" aria-hidden="true" />
+                <h2 className="font-display font-bold text-lg text-slate-900">
+                  Method learned from the page
+                </h2>
+              </div>
+
+              {methodSummary ? (
+                <div className="space-y-3">
+                  <p className="text-base text-slate-700 leading-relaxed">
+                    {methodSummary}
+                  </p>
+                  {workedExamples.length > 0 && (
+                    <p className="text-xs text-teal-700 font-medium">
+                      Based on {workedExamples.length} worked{' '}
+                      {workedExamples.length === 1 ? 'example' : 'examples'} found on the page
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="text-sm sm:text-base text-slate-600">
+                  No worked example found, so the standard method will be used.
+                </p>
+              )}
+            </div>
+
+            {/* Exercise Questions List Card */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+                <div>
+                  <h2 className="font-display font-bold text-lg text-slate-900">
+                    Exercise questions
+                  </h2>
+                  <p className="text-xs text-slate-500 font-mono-nums mt-0.5">
+                    {selectedReviewCount} of {reviewQuestions.length} selected (max {MAX_SOLVE_QUESTIONS})
                   </p>
                 </div>
 
-                {/* Numbered Steps */}
-                <ol className="divide-y divide-slate-100">
-                  {solution.steps.map((step, index) => (
-                    <li key={index} className="py-5 first:pt-1 last:pb-1 space-y-2.5">
-                      <div className="flex items-baseline gap-2.5">
-                        <span className="font-mono-nums text-xs font-semibold text-teal-700 shrink-0">
-                          Step {index + 1}
-                        </span>
-                        <span className="text-slate-300" aria-hidden="true">
-                          ·
-                        </span>
-                        <h3 className="font-display font-semibold text-base sm:text-lg text-slate-900">
-                          <MathText text={step.title} />
-                        </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReviewQuestions((prev) => [
+                      ...prev,
+                      {
+                        id: makeId(),
+                        number: String(prev.length + 1),
+                        text: '',
+                        selected: true,
+                      },
+                    ]);
+                  }}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-teal-700 bg-teal-50 hover:bg-teal-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" aria-hidden="true" />
+                  <span>Add question</span>
+                </button>
+              </div>
+
+              <ul className="divide-y divide-slate-100">
+                {reviewQuestions.map((q) => (
+                  <li key={q.id} className="py-4 first:pt-1 last:pb-1 flex items-start gap-3">
+                    <input
+                      type="checkbox"
+                      checked={q.selected}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setReviewQuestions((prev) =>
+                          prev.map((item) =>
+                            item.id === q.id ? { ...item, selected: checked } : item,
+                          ),
+                        );
+                      }}
+                      aria-label={`Select question ${q.number}`}
+                      className="mt-2.5 w-5 h-5 rounded border-slate-300 text-teal-600 focus:ring-teal-600 cursor-pointer shrink-0"
+                    />
+
+                    <div className="flex-1 min-w-0 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-medium text-slate-500">Question</span>
+                          <input
+                            type="text"
+                            value={q.number}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setReviewQuestions((prev) =>
+                                prev.map((item) =>
+                                  item.id === q.id ? { ...item, number: val } : item,
+                                ),
+                              );
+                            }}
+                            aria-label="Question number"
+                            className="w-20 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-sm font-mono-nums font-medium text-slate-900 focus:bg-white focus:border-teal-600 focus:outline-none"
+                          />
+                        </div>
+
+                        {reviewQuestions.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setReviewQuestions((prev) =>
+                                prev.filter((item) => item.id !== q.id),
+                              )
+                            }
+                            aria-label={`Delete question ${q.number}`}
+                            className="p-1.5 text-slate-400 hover:text-red-600 rounded-lg hover:bg-red-50 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" aria-hidden="true" />
+                          </button>
+                        )}
                       </div>
 
-                      {step.explanation && (
-                        <p className="text-slate-700 text-base leading-relaxed">
-                          <MathText text={step.explanation} />
-                        </p>
-                      )}
+                      <textarea
+                        value={q.text}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setReviewQuestions((prev) =>
+                            prev.map((item) =>
+                              item.id === q.id ? { ...item, text: val } : item,
+                            ),
+                          );
+                        }}
+                        placeholder="Enter maths question..."
+                        rows={2}
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-base text-slate-900 focus:bg-white focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 resize-y"
+                      />
+                    </div>
+                  </li>
+                ))}
+              </ul>
 
-                      {step.working && (
-                        <div className="rounded-xl bg-slate-50 px-4 py-3 border border-slate-200/70">
-                          <MathBlock working={step.working} />
-                        </div>
-                      )}
-                    </li>
-                  ))}
-                </ol>
-
-                {/* Highlighted Final Answer */}
-                <div className="rounded-xl bg-teal-50/80 border border-teal-200 p-5 space-y-2">
-                  <p className="font-display font-semibold text-sm text-teal-800">
-                    Final Answer
+              {tooManySelected && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-900"
+                >
+                  <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  <p>
+                    You can solve up to {MAX_SOLVE_QUESTIONS} questions at once. Please uncheck{' '}
+                    {selectedReviewCount - MAX_SOLVE_QUESTIONS} question
+                    {selectedReviewCount - MAX_SOLVE_QUESTIONS === 1 ? '' : 's'}.
                   </p>
-                  <MathBlock
-                    working={solution.finalAnswer}
-                    className="text-lg sm:text-xl font-semibold text-teal-950"
-                  />
                 </div>
+              )}
 
-                {/* Word Download Section */}
-                <div className="pt-2 space-y-3">
-                  {wordError && (
+              <button
+                type="button"
+                disabled={selectedReviewCount === 0 || tooManySelected}
+                onClick={handleSolveSelectedFromReview}
+                className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-display font-semibold text-base px-6 py-3 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <Sparkles className="w-5 h-5" aria-hidden="true" />
+                <span>
+                  Solve {selectedReviewCount}{' '}
+                  {selectedReviewCount === 1 ? 'Question' : 'Questions'}
+                </span>
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* STAGE 3: SOLUTIONS & WORD DOWNLOAD */}
+        {stage === 'solutions' && (
+          <section className="space-y-6">
+            {/* Header + Navigation */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+                  Step-by-step solutions
+                </h1>
+                {solvingProgress ? (
+                  <p className="text-teal-700 text-sm sm:text-base font-medium mt-1 flex items-center gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                    <span>
+                      Solving question {solvingProgress.current} of {solvingProgress.total}...
+                    </span>
+                  </p>
+                ) : (
+                  <p className="text-slate-600 text-sm sm:text-base mt-1">
+                    {solvedItemsForExport.length} of {solveStates.length} solved
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {!cameFromDirectText && reviewQuestions.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={Boolean(solvingProgress)}
+                    onClick={() => setStage('review')}
+                    className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+                    <span>Review</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleClearAll}
+                  className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                  <span>New Problem</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Each Question Solution Card */}
+            <div className="space-y-5">
+              {solveStates.map((item) => (
+                <article
+                  key={item.id}
+                  className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-5"
+                >
+                  {/* Question Header */}
+                  <div className="pb-3 border-b border-slate-100 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono-nums text-xs font-semibold text-teal-700">
+                        Question {item.number}
+                      </span>
+                      {item.status === 'solving' && (
+                        <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-600" aria-hidden="true" />
+                          <span>Preparing your solution...</span>
+                        </span>
+                      )}
+                      {item.status === 'pending' && (
+                        <span className="text-xs text-slate-400">Waiting...</span>
+                      )}
+                    </div>
+                    <p className="text-base sm:text-lg font-medium text-slate-900 leading-relaxed">
+                      <MathText text={item.questionText} />
+                    </p>
+                  </div>
+
+                  {/* Error on this question only */}
+                  {item.status === 'error' && (
                     <div
                       role="alert"
-                      className="flex items-start gap-2.5 rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-900"
+                      className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-xl bg-red-50 border border-red-200 p-4"
                     >
-                      <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
-                      <p>{wordError}</p>
+                      <div className="flex items-start gap-2.5">
+                        {item.isOfflineError ? (
+                          <WifiOff className="w-5 h-5 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                        ) : (
+                          <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                        )}
+                        <p className="text-sm font-medium text-red-900">
+                          {item.errorMessage}
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleRetrySingleQuestion(item.id)}
+                        className="min-h-[40px] px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Retry this question
+                      </button>
                     </div>
                   )}
 
+                  {/* Solved Content */}
+                  {item.status === 'done' && item.solution && (
+                    <>
+                      {!item.solution.isMathsProblem ? (
+                        <div className="flex items-start gap-2.5 text-slate-700">
+                          <AlertCircle className="w-5 h-5 text-teal-600 shrink-0 mt-0.5" aria-hidden="true" />
+                          <p className="text-base font-medium text-slate-900">
+                            I can only help with maths problems.
+                          </p>
+                        </div>
+                      ) : item.solution.missingDiagramNote ? (
+                        <div className="space-y-3">
+                          {item.solution.methodUsed && (
+                            <p className="text-sm text-teal-800 font-medium">
+                              Method used: {item.solution.methodUsed}
+                            </p>
+                          )}
+                          <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 flex items-start gap-2.5 text-sm sm:text-base text-amber-950">
+                            <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                            <p className="leading-relaxed">{item.solution.missingDiagramNote}</p>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-5">
+                          {item.solution.methodUsed && (
+                            <p className="text-sm text-teal-800 font-medium">
+                              Method used: {item.solution.methodUsed}
+                            </p>
+                          )}
+
+                          <ol className="divide-y divide-slate-100">
+                            {item.solution.steps.map((step, sIdx) => (
+                              <li key={sIdx} className="py-4 first:pt-0 last:pb-0 space-y-2">
+                                <div className="flex items-baseline gap-2">
+                                  <span className="font-mono-nums text-xs font-semibold text-teal-700 shrink-0">
+                                    Step {sIdx + 1}
+                                  </span>
+                                  <span className="text-slate-300" aria-hidden="true">
+                                    ·
+                                  </span>
+                                  <h3 className="font-display font-semibold text-base text-slate-900">
+                                    <MathText text={step.title} />
+                                  </h3>
+                                </div>
+
+                                {step.explanation && (
+                                  <p className="text-slate-700 text-base leading-relaxed">
+                                    <MathText text={step.explanation} />
+                                  </p>
+                                )}
+
+                                {step.working && (
+                                  <div className="rounded-xl bg-slate-50 px-4 py-3 border border-slate-200/70">
+                                    <MathBlock working={step.working} />
+                                  </div>
+                                )}
+                              </li>
+                            ))}
+                          </ol>
+
+                          <div className="rounded-xl bg-teal-50/80 border border-teal-200 p-4 sm:p-5 space-y-1.5">
+                            <p className="font-display font-semibold text-sm text-teal-800">
+                              Final Answer
+                            </p>
+                            <MathBlock
+                              working={item.solution.finalAnswer}
+                              className="text-lg sm:text-xl font-semibold text-teal-950"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </article>
+              ))}
+            </div>
+
+            {/* Copy + Download Word Actions */}
+            {solvedItemsForExport.length > 0 && !solvingProgress && (
+              <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs space-y-3">
+                {wordError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-900"
+                  >
+                    <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                    <p>{wordError}</p>
+                  </div>
+                )}
+
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
                   <button
                     type="button"
                     disabled={downloadingWord}
                     onClick={handleDownloadWord}
-                    className="w-full min-h-[50px] inline-flex items-center justify-center gap-2.5 rounded-xl bg-sky-700 hover:bg-sky-800 active:bg-sky-900 text-white font-display font-semibold text-base px-6 py-3 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed"
+                    className="flex-1 min-h-[50px] inline-flex items-center justify-center gap-2.5 rounded-xl bg-sky-700 hover:bg-sky-800 active:bg-sky-900 text-white font-display font-semibold text-base px-6 py-3 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-70"
                   >
                     {downloadingWord ? (
                       <>
@@ -818,12 +1386,44 @@ export default function App() {
                       </>
                     )}
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={handleCopyAll}
+                    className="min-h-[50px] inline-flex items-center justify-center gap-2 px-5 py-3 text-base font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {copiedAll ? (
+                      <>
+                        <Check className="w-4 h-4 text-teal-600" aria-hidden="true" />
+                        <span className="text-teal-700">Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-4 h-4" aria-hidden="true" />
+                        <span>Copy solution</span>
+                      </>
+                    )}
+                  </button>
                 </div>
-              </>
+              </div>
             )}
           </section>
         )}
       </main>
+
+      {/* Crop Modal */}
+      {cropSession && (
+        <ImageCropModal
+          file={cropSession.file}
+          queueLabel={
+            cropSession.queueTotal > 1
+              ? `Image ${cropSession.queueIndex} of ${cropSession.queueTotal}`
+              : undefined
+          }
+          onComplete={handleCropComplete}
+          onCancel={handleCropCancel}
+        />
+      )}
     </div>
   );
 }

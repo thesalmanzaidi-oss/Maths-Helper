@@ -36,6 +36,27 @@
   font-size: 1.06em;
 }
 
+/* Touch-friendly drag handles for mobile cropping */
+.ReactCrop__drag-handle {
+  width: 18px !important;
+  height: 18px !important;
+  border-radius: 9999px;
+  background-color: #0d9488 !important;
+  border: 2px solid #ffffff !important;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.35);
+}
+
+.ReactCrop__drag-handle::after {
+  width: 34px !important;
+  height: 34px !important;
+  margin-left: -17px !important;
+  margin-top: -17px !important;
+}
+
+.ReactCrop__crop-selection {
+  border: 2px solid #0d9488 !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
