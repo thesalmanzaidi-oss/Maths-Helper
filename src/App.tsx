@@ -363,6 +363,9 @@ export default function App() {
     setCopiedAll(false);
     setWordError(null);
 
+    const total = questionsToSolve.length;
+    setSolvingProgress(total > 0 ? { current: 1, total } : null);
+
     const initialStates: QuestionSolveState[] = questionsToSolve.map((q) => ({
       id: q.id,
       number: q.number,
@@ -371,56 +374,84 @@ export default function App() {
     }));
     setSolveStates(initialStates);
 
-    for (let i = 0; i < questionsToSolve.length; i++) {
-      if (controller.signal.aborted) return;
-      const q = questionsToSolve[i];
+    const CONCURRENCY = 3;
+    let nextIndex = 0;
+    let completedCount = 0;
 
-      setSolvingProgress({ current: i + 1, total: questionsToSolve.length });
-      setSolveStates((prev) =>
-        prev.map((item) => (item.id === q.id ? { ...item, status: 'solving' } : item)),
-      );
+    const worker = async () => {
+      while (!controller.signal.aborted) {
+        const currentIndex = nextIndex;
+        if (currentIndex >= total) return;
+        nextIndex++;
 
-      try {
-        const result = await solveExerciseQuestion(
-          {
-            questionNumber: q.number,
-            questionText: q.text,
-            methodGuide: guide,
-            examples,
-          },
-          controller.signal,
-        );
+        const q = questionsToSolve[currentIndex];
 
         setSolveStates((prev) =>
-          prev.map((item) =>
-            item.id === q.id ? { ...item, status: 'done', solution: result } : item,
-          ),
+          prev.map((item) => (item.id === q.id ? { ...item, status: 'solving' } : item)),
         );
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          return;
+
+        try {
+          const result = await solveExerciseQuestion(
+            {
+              questionNumber: q.number,
+              questionText: q.text,
+              methodGuide: guide,
+              examples,
+            },
+            controller.signal,
+          );
+
+          if (controller.signal.aborted) return;
+
+          setSolveStates((prev) =>
+            prev.map((item) =>
+              item.id === q.id ? { ...item, status: 'done', solution: result } : item,
+            ),
+          );
+        } catch (err) {
+          if (
+            controller.signal.aborted ||
+            (err instanceof DOMException && err.name === 'AbortError')
+          ) {
+            return;
+          }
+          const isOffline =
+            err instanceof FriendlyRequestError && err.kind === 'OFFLINE';
+
+          setSolveStates((prev) =>
+            prev.map((item) =>
+              item.id === q.id
+                ? {
+                    ...item,
+                    status: 'error',
+                    isOfflineError: isOffline,
+                    errorMessage: isOffline
+                      ? 'You seem to be offline. Please check your connection.'
+                      : 'Something went wrong. Please try again in a moment.',
+                  }
+                : item,
+            ),
+          );
+        } finally {
+          if (!controller.signal.aborted) {
+            completedCount++;
+            if (completedCount < total) {
+              setSolvingProgress({
+                current: Math.min(completedCount + 1, total),
+                total,
+              });
+            }
+          }
         }
-        const isOffline =
-          err instanceof FriendlyRequestError && err.kind === 'OFFLINE';
-
-        setSolveStates((prev) =>
-          prev.map((item) =>
-            item.id === q.id
-              ? {
-                  ...item,
-                  status: 'error',
-                  isOfflineError: isOffline,
-                  errorMessage: isOffline
-                    ? 'You seem to be offline. Please check your connection.'
-                    : 'Something went wrong. Please try again in a moment.',
-                }
-              : item,
-          ),
-        );
       }
-    }
+    };
 
-    setSolvingProgress(null);
+    const workerCount = Math.min(CONCURRENCY, total);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    if (!controller.signal.aborted) {
+      setSolvingProgress(null);
+    }
   };
 
   const handleRetrySingleQuestion = async (qId: string) => {

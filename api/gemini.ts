@@ -1,12 +1,16 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { GoogleGenAI } from '@google/genai';
 
+export const config = {
+  maxDuration: 60,
+};
+
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
-const REQUEST_TIMEOUT_MS = 30000;
+const REQUEST_TIMEOUT_MS = 55000;
 const DEFAULT_MODEL = 'gemini-2.5-flash';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
-const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
-const PERMANENT_STATUS_CODES = new Set([400, 401, 403, 404]);
+const RETRYABLE_STATUS_CODES = new Set([429, 503, 504]);
+const PERMANENT_STATUS_CODES = new Set([400, 401, 403, 404, 500]);
 
 interface ApiRequest extends IncomingMessage {
   body?: unknown;
@@ -174,7 +178,7 @@ function classifyError(err: unknown): {
     return { status, retryable: true, message };
   }
 
-  return { status: 500, retryable: true, message };
+  return { status: 500, retryable: false, message };
 }
 
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<void> {
@@ -220,14 +224,14 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
   const extraConfig =
     generationConfig && typeof generationConfig === 'object'
-      ? (generationConfig as Record<string, unknown>)
+      ? { ...(generationConfig as Record<string, unknown>) }
       : {};
 
-  const config: Record<string, unknown> = {
+  const baseConfig: Record<string, unknown> = {
     ...extraConfig,
   };
   if (typeof systemInstruction === 'string' && systemInstruction.trim()) {
-    config.systemInstruction = systemInstruction.trim();
+    baseConfig.systemInstruction = systemInstruction.trim();
   }
 
   const ai = new GoogleGenAI({
@@ -248,12 +252,19 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
   for (let i = 0; i < modelsToTry.length; i++) {
     const activeModel = modelsToTry[i];
+    const modelConfig = { ...baseConfig };
+
+    // Only pass thinkingBudget on Gemini 2.5 models
+    if (activeModel !== DEFAULT_MODEL && 'thinkingConfig' in modelConfig) {
+      delete modelConfig.thinkingConfig;
+    }
+
     try {
       const response = await withTimeout(
         ai.models.generateContent({
           model: activeModel,
           contents: contents as Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'],
-          config: config as Parameters<GoogleGenAI['models']['generateContent']>[0]['config'],
+          config: modelConfig as Parameters<GoogleGenAI['models']['generateContent']>[0]['config'],
         }),
         REQUEST_TIMEOUT_MS,
       );

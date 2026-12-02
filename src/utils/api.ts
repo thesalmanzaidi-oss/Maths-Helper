@@ -50,6 +50,10 @@ export interface GeminiPayload {
   generationConfig?: {
     responseMimeType?: string;
     responseSchema?: Record<string, unknown>;
+    maxOutputTokens?: number;
+    thinkingConfig?: {
+      thinkingBudget: number;
+    };
   };
 }
 
@@ -62,10 +66,10 @@ interface GeminiProxyResponse {
 }
 
 const GEMINI_MODEL = 'gemini-2.5-flash';
-const RETRY_DELAYS_MS = [1000, 2000, 4000];
-const REQUEST_TIMEOUT_MS = 30000;
-const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
-const PERMANENT_HTTP_STATUSES = new Set([400, 401, 403, 404, 405, 413, 422]);
+const RETRY_DELAYS_MS = [1000, 2000];
+const REQUEST_TIMEOUT_MS = 55000;
+const RETRYABLE_HTTP_STATUSES = new Set([429, 503]);
+const PERMANENT_HTTP_STATUSES = new Set([400, 401, 403, 404, 405, 413, 422, 500]);
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -84,6 +88,14 @@ function safeParseModelJson<T>(rawText: string): T {
   return JSON.parse(cleaned) as T;
 }
 
+function isSimpleMathsQuestion(questionText: string, hasBookMethod: boolean): boolean {
+  if (hasBookMethod) return false;
+  const trimmed = questionText
+    .replace(/^(solve|calculate|compute|evaluate|find|what is)\s+/i, '')
+    .trim();
+  return trimmed.length <= 80 && /^[\d\s+\-*/().=×÷^%?,]+$/.test(trimmed);
+}
+
 export async function callGemini<T>(
   payload: GeminiPayload,
   signal?: AbortSignal,
@@ -93,9 +105,10 @@ export async function callGemini<T>(
     throw new FriendlyRequestError('OFFLINE');
   }
 
-  const maxAttempts = RETRY_DELAYS_MS.length + 1;
+  let retryIndex = 0;
+  let timeoutRetryCount = 0;
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+  while (true) {
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
@@ -142,13 +155,12 @@ export async function callGemini<T>(
             error: parseErr instanceof Error ? parseErr.message : String(parseErr),
             rawText: proxyData.text,
           });
-          // Do not retry invalid JSON schema issues
           throw new FriendlyRequestError('FAILED');
         }
       }
 
       console.error('[Maths Helper] /api/gemini error response:', {
-        attempt: attempt + 1,
+        attempt: retryIndex + 1,
         status: response.status,
         error: proxyData?.error,
         rawBody,
@@ -158,15 +170,23 @@ export async function callGemini<T>(
         throw new FriendlyRequestError('IMAGE_TOO_LARGE');
       }
 
+      if (response.status === 504) {
+        if (timeoutRetryCount < 1) {
+          timeoutRetryCount++;
+          await sleep(1000);
+          continue;
+        }
+        throw new FriendlyRequestError('FAILED');
+      }
+
       if (PERMANENT_HTTP_STATUSES.has(response.status) || proxyData?.retryable === false) {
         throw new FriendlyRequestError('FAILED');
       }
 
-      const isTemporary =
-        RETRYABLE_HTTP_STATUSES.has(response.status) || proxyData?.retryable === true;
-
-      if (isTemporary && attempt < RETRY_DELAYS_MS.length) {
-        await sleep(RETRY_DELAYS_MS[attempt]);
+      if (RETRYABLE_HTTP_STATUSES.has(response.status) && retryIndex < RETRY_DELAYS_MS.length) {
+        const delay = RETRY_DELAYS_MS[retryIndex];
+        retryIndex++;
+        await sleep(delay);
         continue;
       }
 
@@ -184,7 +204,7 @@ export async function callGemini<T>(
       }
 
       console.error('[Maths Helper] /api/gemini request exception:', {
-        attempt: attempt + 1,
+        attempt: retryIndex + 1,
         timedOut,
         error: err instanceof Error ? err.message : String(err),
       });
@@ -193,16 +213,25 @@ export async function callGemini<T>(
         throw new FriendlyRequestError('OFFLINE');
       }
 
-      if (attempt < RETRY_DELAYS_MS.length) {
-        await sleep(RETRY_DELAYS_MS[attempt]);
+      if (timedOut) {
+        if (timeoutRetryCount < 1) {
+          timeoutRetryCount++;
+          await sleep(1000);
+          continue;
+        }
+        throw new FriendlyRequestError('FAILED');
+      }
+
+      if (retryIndex < RETRY_DELAYS_MS.length) {
+        const delay = RETRY_DELAYS_MS[retryIndex];
+        retryIndex++;
+        await sleep(delay);
         continue;
       }
 
       throw new FriendlyRequestError('FAILED');
     }
   }
-
-  throw new FriendlyRequestError('FAILED');
 }
 
 export async function extractPageText(
@@ -217,7 +246,7 @@ export async function extractPageText(
     {
       model: GEMINI_MODEL,
       systemInstruction:
-        'You are a precise maths textbook OCR extractor. Return only the requested JSON.',
+        'You are a fast, precise maths textbook OCR extractor. Return only the requested JSON.',
       contents: {
         parts: [
           {
@@ -228,16 +257,18 @@ export async function extractPageText(
           },
           {
             text:
-              'Extract the full mathematical text from this image in English. ' +
-              'Keep all question numbering (e.g., 1, 2, Q1(a)), worked examples, rules, formulas, tables, and diagram labels written in text. ' +
-              'Ignore page numbers, running headers, footers, ads, doodles, and decorative elements. ' +
-              'Write mathematical symbols cleanly in plain text (such as √, ², ³, ±, ×, ÷, /, ^, π). ' +
-              'If the image contains no maths content at all, set isMathsPage to false and extractedText to "".',
+              'Extract the maths text from this image in English. ' +
+              'Keep question numbering (e.g., 1, 2, Q1(a)), worked examples, formulas, tables, and diagram labels. ' +
+              'Ignore page numbers, headers, footers, ads, and doodles. ' +
+              'Use clean plain-text Unicode maths (√, ², ³, ±, ×, ÷, /, ^, π). ' +
+              'If no maths content is found, set isMathsPage to false and extractedText to "".',
           },
         ],
       },
       generationConfig: {
         responseMimeType: 'application/json',
+        maxOutputTokens: 1500,
+        thinkingConfig: { thinkingBudget: 0 },
         responseSchema: {
           type: 'OBJECT',
           properties: {
@@ -249,7 +280,7 @@ export async function extractPageText(
             extractedText: {
               type: 'STRING',
               description:
-                'Full extracted maths text preserving numbering, formulas, examples, and labels.',
+                'Extracted maths text preserving numbering, formulas, examples, and labels.',
             },
           },
           required: ['isMathsPage', 'extractedText'],
@@ -286,18 +317,17 @@ export async function analyzePageContent(
     {
       model: GEMINI_MODEL,
       systemInstruction:
-        'You are a friendly maths tutor analyzing textbook/worksheet pages. Separate worked examples and teaching methods from exercise questions. Return the result strictly as the requested JSON.',
+        'You are a friendly maths tutor. Briefly separate worked examples and a short Method Guide from the exercise questions. Return strictly JSON.',
       contents:
-        `Analyze the following maths textbook/worksheet content:\n\n${combinedText.trim()}\n\n` +
-        'Tasks:\n' +
-        '1. Decide if this content is school-level maths (arithmetic, fractions, percentages, ratios, algebra, geometry, word problems, basic statistics, unit conversion). If it is NOT maths, set isMathsContent to false.\n' +
-        '2. Separate any solved Worked Examples / rules / formulas from the unsolved Exercise Questions.\n' +
-        '3. Build a clear "methodSummary" (short 1-3 sentence summary for the user of the method/rules found, or "" if no worked example or rule is present).\n' +
-        '4. Build a detailed "methodGuide" describing the exact steps, formulas, notation, layout, wording style, and level of detail used in the worked examples (or "" if none present).\n' +
-        '5. List each worked example verbatim/cleanly in "examples".\n' +
-        '6. List each unsolved exercise question in "questions" with its "number" (e.g., "1", "2", "Q1(a)") and full "text" in plain Unicode maths.',
+        `Analyze this maths content concisely:\n\n${combinedText.trim()}\n\n` +
+        '1. Set isMathsContent to false if this is NOT school-level maths.\n' +
+        '2. Keep "methodSummary" to 1-2 short sentences (or "" if no worked examples).\n' +
+        '3. Keep "methodGuide" concise (3-4 short lines listing the book step sequence, formulas, and notation, or "" if none).\n' +
+        '4. Put worked examples in "examples" and unsolved exercise questions in "questions" with { number, text }.',
       generationConfig: {
         responseMimeType: 'application/json',
+        maxOutputTokens: 1500,
+        thinkingConfig: { thinkingBudget: 0 },
         responseSchema: {
           type: 'OBJECT',
           properties: {
@@ -307,18 +337,16 @@ export async function analyzePageContent(
             },
             methodSummary: {
               type: 'STRING',
-              description:
-                'Short summary of the method/rules learned from worked examples, or empty string if none.',
+              description: '1-2 sentence summary of the method/rules, or empty string if none.',
             },
             methodGuide: {
               type: 'STRING',
-              description:
-                'Detailed guide of the steps, formulas, notation, and style of the worked examples, or empty string if none.',
+              description: 'Concise guide of steps, formulas, and notation, or empty string if none.',
             },
             examples: {
               type: 'ARRAY',
               items: { type: 'STRING' },
-              description: 'List of worked examples found on the page.',
+              description: 'Worked examples found on the page.',
             },
             questions: {
               type: 'ARRAY',
@@ -327,11 +355,11 @@ export async function analyzePageContent(
                 properties: {
                   number: {
                     type: 'STRING',
-                    description: 'Question label/number such as "1", "2", or "Q1(a)".',
+                    description: 'Question label such as "1", "2", or "Q1(a)".',
                   },
                   text: {
                     type: 'STRING',
-                    description: 'Full plain-text statement of the question.',
+                    description: 'Plain-text statement of the question.',
                   },
                 },
                 required: ['number', 'text'],
@@ -414,14 +442,15 @@ export async function solveExerciseQuestion(
   const methodGuide = params.methodGuide?.trim() ?? '';
   const examples = (params.examples ?? []).filter((e) => e.trim().length > 0);
   const hasBookMethod = Boolean(methodGuide || examples.length > 0);
+  const simpleQuestion = isSimpleMathsQuestion(questionText, hasBookMethod);
 
   const methodReferenceBlock = hasBookMethod
     ? `BOOK METHOD GUIDE:\n${methodGuide || 'Follow the worked examples closely.'}\n\n` +
       (examples.length > 0
-        ? `WORKED EXAMPLES FROM THE PAGE:\n${examples.map((ex, i) => `Example ${i + 1}:\n${ex}`).join('\n\n')}\n\n`
+        ? `WORKED EXAMPLES:\n${examples.map((ex, i) => `Example ${i + 1}:\n${ex}`).join('\n\n')}\n\n`
         : '') +
-      'STRICT RULE: Solve the question using the EXACT same method, sequence of steps, formulas, notation, layout, and wording style shown in the worked examples above. Do not use a different or shortcut method.\n\n'
-    : 'No worked example was provided. Solve using the standard, clear school-level method. State the method used (e.g., "Standard school method").\n\n';
+      'STRICT RULE: Follow the exact same method, step sequence, formulas, and notation as the worked examples above.\n\n'
+    : 'Solve using the standard school method. Set methodUsed to "Standard school method".\n\n';
 
   const parsed = await callGemini<{
     isMathsProblem?: unknown;
@@ -434,17 +463,19 @@ export async function solveExerciseQuestion(
     {
       model: GEMINI_MODEL,
       systemInstruction:
-        'You are a friendly maths tutor. Solve only maths problems, step by step, with simple explanations. Return the result strictly as the requested JSON.',
+        'You are a friendly maths tutor. Solve only maths problems with concise, clear steps. Return strictly the requested JSON.',
       contents:
         `${methodReferenceBlock}` +
-        `QUESTION TO SOLVE:\nNumber: ${questionNumber}\nText: ${questionText}\n\n` +
-        'Instructions:\n' +
-        '- Only solve school-level maths problems. If this is not a maths problem, set isMathsProblem to false.\n' +
-        '- If the question requires a diagram/figure whose values or labels are missing from the text, do NOT guess—set missingDiagramNote to a polite note explaining exactly what diagram details are missing, leave steps empty, and set finalAnswer to "".\n' +
-        '- Otherwise, set missingDiagramNote to "" and provide clear numbered steps matching the book method (e.g., formula first, then substitution, then simplification, then final answer with units).\n' +
+        `QUESTION (${questionNumber}): ${questionText}\n\n` +
+        'Rules:\n' +
+        '- Keep steps concise: maximum 6 steps, with 1 to 2 short sentences per explanation.\n' +
+        '- If not a maths problem, set isMathsProblem to false.\n' +
+        '- If a required diagram is missing from text, explain politely what is missing in missingDiagramNote instead of guessing.\n' +
         '- Write "working" and "finalAnswer" in clean plain-text Unicode maths (√, ², ³, ±, ×, ÷, /, ^, π) with NO LaTeX backslashes or $ signs.',
       generationConfig: {
         responseMimeType: 'application/json',
+        maxOutputTokens: 1500,
+        thinkingConfig: { thinkingBudget: simpleQuestion ? 0 : 512 },
         responseSchema: {
           type: 'OBJECT',
           properties: {
@@ -542,7 +573,7 @@ export async function solveExerciseQuestion(
     throw new FriendlyRequestError('FAILED');
   }
 
-  const steps: SolutionStep[] = parsed.steps.map((rawStep, index) => {
+  const steps: SolutionStep[] = parsed.steps.slice(0, 6).map((rawStep, index) => {
     const step = (rawStep ?? {}) as {
       title?: unknown;
       explanation?: unknown;
