@@ -44,7 +44,7 @@ export class FriendlyRequestError extends Error {
 }
 
 export interface GeminiPayload {
-  model: string;
+  model?: string;
   contents: unknown;
   systemInstruction?: string;
   generationConfig?: {
@@ -52,7 +52,7 @@ export interface GeminiPayload {
     responseSchema?: Record<string, unknown>;
     maxOutputTokens?: number;
     thinkingConfig?: {
-      thinkingBudget: number;
+      thinkingLevel?: string;
     };
   };
 }
@@ -65,7 +65,6 @@ interface GeminiProxyResponse {
   retryable?: boolean;
 }
 
-const GEMINI_MODEL = 'gemini-2.5-flash';
 const RETRY_DELAYS_MS = [1000, 2000];
 const REQUEST_TIMEOUT_MS = 55000;
 const RETRYABLE_HTTP_STATUSES = new Set([429, 503]);
@@ -86,14 +85,6 @@ function safeParseModelJson<T>(rawText: string): T {
   }
 
   return JSON.parse(cleaned) as T;
-}
-
-function isSimpleMathsQuestion(questionText: string, hasBookMethod: boolean): boolean {
-  if (hasBookMethod) return false;
-  const trimmed = questionText
-    .replace(/^(solve|calculate|compute|evaluate|find|what is)\s+/i, '')
-    .trim();
-  return trimmed.length <= 80 && /^[\d\s+\-*/().=×÷^%?,]+$/.test(trimmed);
 }
 
 export async function callGemini<T>(
@@ -244,7 +235,6 @@ export async function extractPageText(
     extractedText?: unknown;
   }>(
     {
-      model: GEMINI_MODEL,
       systemInstruction:
         'You are a fast, precise maths textbook OCR extractor. Return only the requested JSON.',
       contents: {
@@ -268,7 +258,6 @@ export async function extractPageText(
       generationConfig: {
         responseMimeType: 'application/json',
         maxOutputTokens: 1500,
-        thinkingConfig: { thinkingBudget: 0 },
         responseSchema: {
           type: 'OBJECT',
           properties: {
@@ -315,7 +304,6 @@ export async function analyzePageContent(
     questions?: unknown;
   }>(
     {
-      model: GEMINI_MODEL,
       systemInstruction:
         'You are a friendly maths tutor. Briefly separate worked examples and a short Method Guide from the exercise questions. Return strictly JSON.',
       contents:
@@ -327,7 +315,6 @@ export async function analyzePageContent(
       generationConfig: {
         responseMimeType: 'application/json',
         maxOutputTokens: 1500,
-        thinkingConfig: { thinkingBudget: 0 },
         responseSchema: {
           type: 'OBJECT',
           properties: {
@@ -442,7 +429,6 @@ export async function solveExerciseQuestion(
   const methodGuide = params.methodGuide?.trim() ?? '';
   const examples = (params.examples ?? []).filter((e) => e.trim().length > 0);
   const hasBookMethod = Boolean(methodGuide || examples.length > 0);
-  const simpleQuestion = isSimpleMathsQuestion(questionText, hasBookMethod);
 
   const methodReferenceBlock = hasBookMethod
     ? `BOOK METHOD GUIDE:\n${methodGuide || 'Follow the worked examples closely.'}\n\n` +
@@ -461,7 +447,6 @@ export async function solveExerciseQuestion(
     finalAnswer?: unknown;
   }>(
     {
-      model: GEMINI_MODEL,
       systemInstruction:
         'You are a friendly maths tutor. Solve only maths problems with concise, clear steps. Return strictly the requested JSON.',
       contents:
@@ -475,7 +460,6 @@ export async function solveExerciseQuestion(
       generationConfig: {
         responseMimeType: 'application/json',
         maxOutputTokens: 1500,
-        thinkingConfig: { thinkingBudget: simpleQuestion ? 0 : 512 },
         responseSchema: {
           type: 'OBJECT',
           properties: {

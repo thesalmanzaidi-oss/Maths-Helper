@@ -1,16 +1,16 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 
 export const config = {
   maxDuration: 60,
 };
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
-const REQUEST_TIMEOUT_MS = 55000;
-const DEFAULT_MODEL = 'gemini-2.5-flash';
-const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
-const RETRYABLE_STATUS_CODES = new Set([429, 503, 504]);
-const PERMANENT_STATUS_CODES = new Set([400, 401, 403, 404, 500]);
+const MAX_TOTAL_DURATION_MS = 50000;
+const PER_ATTEMPT_TIMEOUT_MS = 22000;
+const RETRY_PASS_DELAY_MS = 2000;
+const DEFAULT_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+const TRANSIENT_STATUS_CODES = new Set([429, 503, 504]);
 
 interface ApiRequest extends IncomingMessage {
   body?: unknown;
@@ -41,6 +41,10 @@ function sendJson(res: ApiResponse, statusCode: number, data: unknown): void {
   res.end(JSON.stringify(data));
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function getApiKey(): string | null {
   const candidates = [
     process.env.GEMINI_API_KEY,
@@ -54,6 +58,49 @@ function getApiKey(): string | null {
     }
   }
   return null;
+}
+
+function getModelList(requestedModel?: unknown): string[] {
+  const envModels = process.env.GEMINI_MODELS
+    ?.split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+
+  if (envModels && envModels.length > 0) {
+    return envModels;
+  }
+
+  if (typeof requestedModel === 'string' && requestedModel.trim()) {
+    const trimmed = requestedModel.trim();
+    if (!DEFAULT_MODELS.includes(trimmed)) {
+      return [trimmed, ...DEFAULT_MODELS];
+    }
+  }
+
+  return [...DEFAULT_MODELS];
+}
+
+function buildModelConfig(
+  activeModel: string,
+  baseConfig: Record<string, unknown>,
+  includeThinking: boolean,
+): Record<string, unknown> {
+  const nextConfig: Record<string, unknown> = { ...baseConfig };
+
+  if (!includeThinking) {
+    delete nextConfig.thinkingConfig;
+    return nextConfig;
+  }
+
+  const lowestLevel = activeModel.startsWith('gemini-4')
+    ? ThinkingLevel.LOW
+    : ThinkingLevel.MINIMAL;
+
+  nextConfig.thinkingConfig = {
+    thinkingLevel: lowestLevel,
+  };
+
+  return nextConfig;
 }
 
 async function readJsonBodyWithLimit(req: ApiRequest): Promise<
@@ -137,7 +184,6 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 function classifyError(err: unknown): {
   status: number;
-  retryable: boolean;
   message: string;
 } {
   const e = err as {
@@ -147,6 +193,10 @@ function classifyError(err: unknown): {
     error?: { code?: number; message?: string };
     isTimeout?: boolean;
   };
+
+  if (e?.isTimeout) {
+    return { status: 504, message: e.message || 'Request timed out' };
+  }
 
   let status =
     typeof e?.status === 'number'
@@ -166,19 +216,58 @@ function classifyError(err: unknown): {
     }
   }
 
-  if (e?.isTimeout) {
-    return { status: 504, retryable: true, message };
-  }
+  return { status, message };
+}
 
-  if (PERMANENT_STATUS_CODES.has(status)) {
-    return { status, retryable: false, message };
-  }
+async function generateWithModel(
+  ai: GoogleGenAI,
+  activeModel: string,
+  contents: unknown,
+  baseConfig: Record<string, unknown>,
+  deadline: number,
+) {
+  const remainingBeforeAttempt = deadline - Date.now();
+  const attemptTimeoutMs = Math.min(PER_ATTEMPT_TIMEOUT_MS, remainingBeforeAttempt);
 
-  if (RETRYABLE_STATUS_CODES.has(status)) {
-    return { status, retryable: true, message };
-  }
+  const configWithThinking = buildModelConfig(activeModel, baseConfig, true);
 
-  return { status: 500, retryable: false, message };
+  try {
+    return await withTimeout(
+      ai.models.generateContent({
+        model: activeModel,
+        contents: contents as Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'],
+        config: configWithThinking as Parameters<GoogleGenAI['models']['generateContent']>[0]['config'],
+      }),
+      attemptTimeoutMs,
+    );
+  } catch (err) {
+    const info = classifyError(err);
+    if (info.status !== 400) {
+      throw err;
+    }
+
+    console.error(
+      `[Maths Helper /api/gemini] Model ${activeModel} returned 400 with thinkingConfig; retrying once without thinkingConfig:`,
+      info.message,
+    );
+
+    const remainingForRetry = deadline - Date.now();
+    if (remainingForRetry <= 1000) {
+      throw err;
+    }
+
+    const retryTimeoutMs = Math.min(PER_ATTEMPT_TIMEOUT_MS, remainingForRetry);
+    const configWithoutThinking = buildModelConfig(activeModel, baseConfig, false);
+
+    return await withTimeout(
+      ai.models.generateContent({
+        model: activeModel,
+        contents: contents as Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'],
+        config: configWithoutThinking as Parameters<GoogleGenAI['models']['generateContent']>[0]['config'],
+      }),
+      retryTimeoutMs,
+    );
+  }
 }
 
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<void> {
@@ -219,9 +308,6 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     return;
   }
 
-  const requestedModel =
-    typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_MODEL;
-
   const extraConfig =
     generationConfig && typeof generationConfig === 'object'
       ? { ...(generationConfig as Record<string, unknown>) }
@@ -243,62 +329,108 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     },
   });
 
-  const modelsToTry =
-    requestedModel === DEFAULT_MODEL
-      ? [DEFAULT_MODEL, FALLBACK_MODEL]
-      : [requestedModel];
+  const models = getModelList(model);
+  const skippedModels = new Set<string>();
+  const deadline = Date.now() + MAX_TOTAL_DURATION_MS;
 
   let lastError: unknown;
 
-  for (let i = 0; i < modelsToTry.length; i++) {
-    const activeModel = modelsToTry[i];
-    const modelConfig = { ...baseConfig };
-
-    // Only pass thinkingBudget on Gemini 2.5 models
-    if (activeModel !== DEFAULT_MODEL && 'thinkingConfig' in modelConfig) {
-      delete modelConfig.thinkingConfig;
+  for (let pass = 0; pass < 2; pass++) {
+    const candidates = models.filter((m) => !skippedModels.has(m));
+    if (candidates.length === 0) {
+      break;
     }
 
-    try {
-      const response = await withTimeout(
-        ai.models.generateContent({
+    let allFailedWith503Or429 = true;
+
+    for (const activeModel of candidates) {
+      if (deadline - Date.now() <= 500) {
+        allFailedWith503Or429 = false;
+        break;
+      }
+
+      try {
+        const response = await generateWithModel(
+          ai,
+          activeModel,
+          contents,
+          baseConfig,
+          deadline,
+        );
+
+        sendJson(res, 200, {
+          ok: true,
+          text: response.text ?? '',
           model: activeModel,
-          contents: contents as Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'],
-          config: modelConfig as Parameters<GoogleGenAI['models']['generateContent']>[0]['config'],
-        }),
-        REQUEST_TIMEOUT_MS,
-      );
+        });
+        return;
+      } catch (err) {
+        lastError = err;
+        const info = classifyError(err);
+        console.error(
+          `[Maths Helper /api/gemini] Model ${activeModel} error (${info.status}, pass ${pass + 1}):`,
+          info.message,
+        );
 
-      sendJson(res, 200, {
-        ok: true,
-        text: response.text ?? '',
-        model: activeModel,
-      });
-      return;
-    } catch (err) {
-      lastError = err;
-      const info = classifyError(err);
-      console.error(`[Maths Helper /api/gemini] Model ${activeModel} error (${info.status}):`, info.message);
+        if (info.status === 404) {
+          skippedModels.add(activeModel);
+          continue;
+        }
 
-      const canFallback =
-        (info.status === 404 || info.status === 429 || info.status === 503) &&
-        i < modelsToTry.length - 1;
-      if (!canFallback) {
+        if (info.status === 503 || info.status === 429) {
+          continue;
+        }
+
+        allFailedWith503Or429 = false;
+
+        if (TRANSIENT_STATUS_CODES.has(info.status)) {
+          continue;
+        }
+
+        // Permanent error (400 after retry-without-thinking, 401, 403, 500, etc.)
         sendJson(res, info.status, {
           ok: false,
           error: info.message,
-          retryable: info.retryable,
+          retryable: false,
         });
         return;
       }
     }
+
+    const remainingCandidates = models.filter((m) => !skippedModels.has(m));
+    const remainingMs = deadline - Date.now();
+
+    if (
+      pass === 0 &&
+      allFailedWith503Or429 &&
+      remainingCandidates.length > 0 &&
+      remainingMs > RETRY_PASS_DELAY_MS + 1500
+    ) {
+      console.error(
+        `[Maths Helper /api/gemini] All available models returned 503/429. Waiting ${RETRY_PASS_DELAY_MS}ms before final pass:`,
+        remainingCandidates,
+      );
+      await sleep(RETRY_PASS_DELAY_MS);
+      continue;
+    }
+
+    break;
   }
 
-  const fallbackInfo = classifyError(lastError);
-  console.error('[Maths Helper /api/gemini] All model attempts failed:', fallbackInfo.message);
-  sendJson(res, fallbackInfo.status, {
+  const finalInfo = lastError
+    ? classifyError(lastError)
+    : { status: 504, message: 'Request exceeded time budget' };
+
+  console.error('[Maths Helper /api/gemini] All model attempts exhausted:', {
+    models,
+    skipped404Models: Array.from(skippedModels),
+    status: finalInfo.status,
+    error: finalInfo.message,
+  });
+
+  sendJson(res, finalInfo.status, {
     ok: false,
-    error: fallbackInfo.message,
-    retryable: fallbackInfo.retryable,
+    error: finalInfo.message,
+    retryable: false,
   });
 }
