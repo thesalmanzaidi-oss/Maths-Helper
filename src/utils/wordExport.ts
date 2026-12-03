@@ -133,19 +133,30 @@ export async function downloadSolutionsAsWord(params: {
     );
 
     if (solution.methodUsed) {
+      const methodIsUrdu = isUrduSolution && containsUrduScript(solution.methodUsed);
       questionBlocks.push(
-        new Paragraph({
-          spacing: { after: 120 },
-          children: [
-            new TextRun({
-              text: `Method used: ${solution.methodUsed}`,
-              italics: true,
-              font: FONT_FAMILY,
-              size: 22, // 11 pt
-              color: '0F766E',
+        methodIsUrdu
+          ? new Paragraph({
+              bidirectional: true,
+              alignment: AlignmentType.RIGHT,
+              spacing: { after: 120 },
+              children: buildMixedBidiRuns(solution.methodUsed, {
+                color: '0F766E',
+                size: URDU_BODY_SIZE_HALF_PT,
+              }),
+            })
+          : new Paragraph({
+              spacing: { after: 120 },
+              children: [
+                new TextRun({
+                  text: `Method used: ${solution.methodUsed}`,
+                  italics: true,
+                  font: FONT_FAMILY,
+                  size: 22, // 11 pt
+                  color: '0F766E',
+                }),
+              ],
             }),
-          ],
-        }),
       );
     }
 

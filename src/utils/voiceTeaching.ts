@@ -1,21 +1,16 @@
-import type { ExplanationLanguage, SolveQuestionResponse } from './api';
-
-export interface SpeechRun {
-  text: string;
-  lang: string;
-  voice: SpeechSynthesisVoice | null;
-  isUrdu: boolean;
-}
+import type {
+  SolveQuestionResponse,
+  VoiceLanguage,
+  VoiceNarrationCache,
+} from './api';
 
 export interface VoiceSegmentItem {
   label: string;
-  text: string;
+  sentences: string[];
   stepIndex: number; // 0..steps.length-1 for steps, steps.length for finalAnswer
 }
 
 const URDU_CHAR_REGEX = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
-const URDU_LETTER_REGEX = /[\u0620-\u065F\u066E-\u06D3\u06D5-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
-const LATIN_OR_DIGIT_REGEX = /[A-Za-z0-9]/;
 
 export function isSpeechSynthesisSupported(): boolean {
   return (
@@ -29,200 +24,264 @@ export function containsUrduText(text: string): boolean {
   return URDU_CHAR_REGEX.test(text);
 }
 
-export function findUrduVoice(
-  voices: SpeechSynthesisVoice[],
-): SpeechSynthesisVoice | null {
-  if (!voices.length) return null;
+export function getEnglishVoices(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice[] {
+  const priority = (v: SpeechSynthesisVoice): number => {
+    const lang = v.lang.toLowerCase().replace('_', '-');
+    if (lang === 'en-us') return 0;
+    if (lang === 'en-gb') return 1;
+    if (lang === 'en-in') return 2;
+    if (lang.startsWith('en')) return 3;
+    return 9;
+  };
 
-  const exactUrPk = voices.find((v) => v.lang.toLowerCase().replace('_', '-') === 'ur-pk');
-  if (exactUrPk) return exactUrPk;
-
-  const exactUrIn = voices.find((v) => v.lang.toLowerCase().replace('_', '-') === 'ur-in');
-  if (exactUrIn) return exactUrIn;
-
-  const anyUrLang = voices.find((v) => v.lang.toLowerCase().startsWith('ur'));
-  if (anyUrLang) return anyUrLang;
-
-  const namedUrdu = voices.find((v) => /urdu/i.test(v.name));
-  return namedUrdu ?? null;
+  return voices
+    .filter((v) => v.lang.toLowerCase().startsWith('en'))
+    .sort((a, b) => {
+      const diff = priority(a) - priority(b);
+      if (diff !== 0) return diff;
+      const aGoogleOrMs = /google|microsoft/i.test(a.name) ? 0 : 1;
+      const bGoogleOrMs = /google|microsoft/i.test(b.name) ? 0 : 1;
+      if (aGoogleOrMs !== bGoogleOrMs) return aGoogleOrMs - bGoogleOrMs;
+      return a.name.localeCompare(b.name);
+    });
 }
 
-export function findEnglishVoice(
+export function getHindiVoices(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice[] {
+  const priority = (v: SpeechSynthesisVoice): number => {
+    const lang = v.lang.toLowerCase().replace('_', '-');
+    const isGoogleOrMs = /google|microsoft/i.test(v.name);
+    if (lang === 'hi-in' && isGoogleOrMs) return 0;
+    if (lang === 'hi-in') return 1;
+    if (lang.startsWith('hi') && isGoogleOrMs) return 2;
+    if (lang.startsWith('hi')) return 3;
+    return 4;
+  };
+
+  return voices
+    .filter(
+      (v) => v.lang.toLowerCase().startsWith('hi') || /\bhindi\b|हिन्दी/i.test(v.name),
+    )
+    .sort((a, b) => {
+      const diff = priority(a) - priority(b);
+      if (diff !== 0) return diff;
+      return a.name.localeCompare(b.name);
+    });
+}
+
+export function resolveVoiceForSelection(
   voices: SpeechSynthesisVoice[],
-): SpeechSynthesisVoice | null {
-  if (!voices.length) return null;
+  voiceLanguage: VoiceLanguage,
+  selectedVoiceURI: string,
+): {
+  voice: SpeechSynthesisVoice | null;
+  isHindiFallbackToEnglish: boolean;
+} {
+  const englishVoices = getEnglishVoices(voices);
+  const bestEnglish =
+    englishVoices.find((v) => v.default) ??
+    englishVoices[0] ??
+    voices.find((v) => v.default) ??
+    voices[0] ??
+    null;
 
-  const englishVoices = voices.filter((v) => v.lang.toLowerCase().startsWith('en'));
-  if (englishVoices.length > 0) {
-    const defaultEn = englishVoices.find((v) => v.default);
-    if (defaultEn) return defaultEn;
-
-    const preferred =
-      englishVoices.find((v) => /^en[-_]gb$/i.test(v.lang)) ??
-      englishVoices.find((v) => /^en[-_]us$/i.test(v.lang)) ??
-      englishVoices.find((v) => /^en[-_]in$/i.test(v.lang));
-    return preferred ?? englishVoices[0];
+  if (voiceLanguage === 'hi') {
+    const hindiVoices = getHindiVoices(voices);
+    if (hindiVoices.length > 0) {
+      const chosen =
+        (selectedVoiceURI && hindiVoices.find((v) => v.voiceURI === selectedVoiceURI)) ||
+        hindiVoices[0];
+      return { voice: chosen, isHindiFallbackToEnglish: false };
+    }
+    return { voice: bestEnglish, isHindiFallbackToEnglish: true };
   }
 
-  return voices.find((v) => v.default) ?? voices[0] ?? null;
+  const chosenEnglish =
+    (selectedVoiceURI && englishVoices.find((v) => v.voiceURI === selectedVoiceURI)) ||
+    bestEnglish;
+
+  return { voice: chosenEnglish, isHindiFallbackToEnglish: false };
 }
 
-export function convertMathSymbolsToSpokenWords(input: string): string {
+export function convertMathSymbolsToSpokenWords(
+  input: string,
+  voiceLanguage: VoiceLanguage,
+): string {
   if (!input) return '';
+
+  const words =
+    voiceLanguage === 'hi'
+      ? {
+          plus: ' प्लस ',
+          minus: ' माइनस ',
+          times: ' टाइम्स ',
+          dividedBy: ' डिवाइड बाय ',
+          equals: ' इक्वल्स ',
+          squared: ' स्क्वेयर्ड ',
+          cubed: ' क्यूब्ड ',
+          powerOf: ' की पावर ',
+          sqrt: ' स्क्वेयर रूट ऑफ ',
+          percent: ' परसेंट ',
+          plusOrMinus: ' प्लस या माइनस ',
+          notEqual: ' इक्वल नहीं है ',
+          lessEqual: ' छोटा या बराबर है ',
+          greaterEqual: ' बड़ा या बराबर है ',
+          approx: ' लगभग बराबर है ',
+          pi: ' पाई ',
+        }
+      : {
+          plus: ' plus ',
+          minus: ' minus ',
+          times: ' times ',
+          dividedBy: ' divided by ',
+          equals: ' equals ',
+          squared: ' squared ',
+          cubed: ' cubed ',
+          powerOf: ' to the power of ',
+          sqrt: ' square root of ',
+          percent: ' percent ',
+          plusOrMinus: ' plus or minus ',
+          notEqual: ' is not equal to ',
+          lessEqual: ' is less than or equal to ',
+          greaterEqual: ' is greater than or equal to ',
+          approx: ' is approximately equal to ',
+          pi: ' pi ',
+        };
 
   let text = input
     .replace(/\$\$/g, ' ')
     .replace(/\$/g, ' ')
     .replace(/\r?\n+/g, '. ');
 
-  // Exponents & roots
   text = text
-    .replace(/√\s*\(([^)]+)\)/g, ' square root of $1 ')
-    .replace(/√\s*([a-zA-Z0-9]+)/g, ' square root of $1 ')
-    .replace(/√/g, ' square root of ')
-    .replace(/²|\^2\b/g, ' squared ')
-    .replace(/³|\^3\b/g, ' cubed ')
-    .replace(/\^\s*\(([^)]+)\)/g, ' to the power of $1 ')
-    .replace(/\^\s*([a-zA-Z0-9]+)/g, ' to the power of $1 ');
+    .replace(/√\s*\(([^)]+)\)/g, `${words.sqrt}$1 `)
+    .replace(/√\s*([a-zA-Z0-9]+)/g, `${words.sqrt}$1 `)
+    .replace(/√/g, words.sqrt)
+    .replace(/²|\^2\b/g, words.squared)
+    .replace(/³|\^3\b/g, words.cubed)
+    .replace(/\^\s*\(([^)]+)\)/g, `${words.powerOf}$1 `)
+    .replace(/\^\s*([a-zA-Z0-9]+)/g, `${words.powerOf}$1 `);
 
-  // Operators & comparison symbols
   text = text
-    .replace(/±/g, ' plus or minus ')
-    .replace(/×|\*/g, ' times ')
-    .replace(/÷/g, ' divided by ')
-    .replace(/(\w|\))\s*\/\s*(\w|\()/g, '$1 divided by $2')
-    .replace(/\//g, ' divided by ')
-    .replace(/\+/g, ' plus ')
-    .replace(/≠/g, ' is not equal to ')
-    .replace(/≤/g, ' is less than or equal to ')
-    .replace(/≥/g, ' is greater than or equal to ')
-    .replace(/≈/g, ' is approximately equal to ')
-    .replace(/=/g, ' equals ')
-    .replace(/%/g, ' percent ')
-    .replace(/π/g, ' pi ');
+    .replace(/±/g, words.plusOrMinus)
+    .replace(/×|\*/g, words.times)
+    .replace(/÷/g, words.dividedBy)
+    .replace(/(\w|\))\s*\/\s*(\w|\()/g, `$1${words.dividedBy}$2`)
+    .replace(/\//g, words.dividedBy)
+    .replace(/\+/g, words.plus)
+    .replace(/≠/g, words.notEqual)
+    .replace(/≤/g, words.lessEqual)
+    .replace(/≥/g, words.greaterEqual)
+    .replace(/≈/g, words.approx)
+    .replace(/=/g, words.equals)
+    .replace(/%/g, words.percent)
+    .replace(/π/g, words.pi);
 
-  // Minus sign: between operands, after whitespace before a digit/variable, or at start
+  // Minus sign: between operands, after whitespace before digit/variable, or at start
   text = text
-    .replace(/(^|[\s(=\[,،۔])-\s*(?=[a-zA-Z0-9(])/g, '$1minus ')
-    .replace(/([a-zA-Z0-9)])\s+-\s+(?=[a-zA-Z0-9(])/g, '$1 minus ')
-    .replace(/(\d)\s*-\s*(\d)/g, '$1 minus $2');
+    .replace(/(^|[\s(=\[,،۔])-\s*(?=[a-zA-Z0-9(])/g, `$1${words.minus.trimStart()}`)
+    .replace(/([a-zA-Z0-9)])\s+-\s+(?=[a-zA-Z0-9(])/g, `$1${words.minus}`)
+    .replace(/(\d)\s*-\s*(\d)/g, `$1${words.minus}$2`);
 
   return text.replace(/\s+/g, ' ').trim();
 }
 
-export function buildSolutionSpeechSegments(
-  solution: SolveQuestionResponse,
-): VoiceSegmentItem[] {
-  const segments: VoiceSegmentItem[] = solution.steps.map((step, idx) => {
-    const spokenTitle = convertMathSymbolsToSpokenWords(step.title);
-    const spokenExplanation = convertMathSymbolsToSpokenWords(step.explanation);
-    const spokenWorking = convertMathSymbolsToSpokenWords(step.working);
+export function splitIntoShortSentences(text: string): string[] {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return [];
 
-    const textParts = [
-      `Step ${idx + 1}.`,
-      spokenTitle,
-      spokenExplanation,
-      spokenWorking,
-    ].filter((part) => part && part.trim().length > 0);
+  // Split on sentence boundaries (., ।, ?, !, ;) without breaking decimals like 2.5
+  const rawParts = cleaned
+    .split(/(?<!\d)(?<=[.?!।;])\s+|(?<=[।?!;])/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+
+  const shortSentences: string[] = [];
+  for (const part of rawParts) {
+    if (part.length <= 140) {
+      shortSentences.push(part);
+      continue;
+    }
+
+    // Break long clauses on comma or Urdu comma
+    const subParts = part
+      .split(/(?<=[,،])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+    let buffer = '';
+    for (const sub of subParts) {
+      if (buffer && buffer.length + sub.length + 1 > 140) {
+        shortSentences.push(buffer);
+        buffer = sub;
+      } else {
+        buffer = buffer ? `${buffer} ${sub}` : sub;
+      }
+    }
+    if (buffer) {
+      shortSentences.push(buffer);
+    }
+  }
+
+  return shortSentences.length > 0 ? shortSentences : [cleaned];
+}
+
+export function buildVoiceSegmentsFromSolution(
+  solution: SolveQuestionResponse,
+  voiceLanguage: VoiceLanguage,
+  cachedNarration?: VoiceNarrationCache,
+): VoiceSegmentItem[] {
+  const totalSteps = solution.steps.length;
+
+  const segments: VoiceSegmentItem[] = solution.steps.map((step, idx) => {
+    let rawText = '';
+
+    if (solution.language === 'ur' && voiceLanguage === 'hi') {
+      // Use inline spokenHindi from the same solve call, fallback silently if missing
+      rawText =
+        step.spokenHindi?.trim() ||
+        [step.title, step.explanation, step.working].filter(Boolean).join('. ');
+    } else if (solution.language !== voiceLanguage && cachedNarration?.steps[idx]) {
+      rawText = cachedNarration.steps[idx];
+    } else {
+      const stepPrefix = voiceLanguage === 'hi' ? `स्टेप ${idx + 1}.` : `Step ${idx + 1}.`;
+      rawText = [stepPrefix, step.title, step.explanation, step.working]
+        .filter((part) => part && part.trim().length > 0)
+        .join('. ');
+    }
+
+    const spoken = convertMathSymbolsToSpokenWords(rawText, voiceLanguage);
 
     return {
-      label: `Step ${idx + 1} of ${solution.steps.length}`,
-      text: textParts.join(' '),
+      label: `Step ${idx + 1} of ${totalSteps}`,
+      sentences: splitIntoShortSentences(spoken),
       stepIndex: idx,
     };
   });
 
   if (solution.finalAnswer) {
+    let rawFinal = '';
+
+    if (solution.language === 'ur' && voiceLanguage === 'hi') {
+      rawFinal =
+        solution.finalAnswerSpokenHindi?.trim() ||
+        `फाइनल आंसर: ${solution.finalAnswer}`;
+    } else if (solution.language !== voiceLanguage && cachedNarration?.finalAnswer) {
+      rawFinal = cachedNarration.finalAnswer;
+    } else {
+      rawFinal =
+        voiceLanguage === 'hi'
+          ? `फाइनल आंसर: ${solution.finalAnswer}`
+          : `Final Answer: ${solution.finalAnswer}`;
+    }
+
+    const spokenFinal = convertMathSymbolsToSpokenWords(rawFinal, voiceLanguage);
+
     segments.push({
       label: 'Final Answer',
-      text: `Final Answer: ${convertMathSymbolsToSpokenWords(solution.finalAnswer)}`,
-      stepIndex: solution.steps.length,
+      sentences: splitIntoShortSentences(spokenFinal),
+      stepIndex: totalSteps,
     });
   }
 
   return segments;
-}
-
-export function splitIntoSpeechRuns(
-  spokenText: string,
-  language: ExplanationLanguage,
-  urduVoice: SpeechSynthesisVoice | null,
-  englishVoice: SpeechSynthesisVoice | null,
-): SpeechRun[] {
-  const cleaned = spokenText.trim();
-  if (!cleaned) return [];
-
-  const hasUrduChars = containsUrduText(cleaned);
-
-  // English mode or no Urdu characters present: single continuous English run
-  if (language !== 'ur' || !hasUrduChars) {
-    return [
-      {
-        text: cleaned,
-        lang: englishVoice?.lang || 'en-US',
-        voice: englishVoice,
-        isUrdu: false,
-      },
-    ];
-  }
-
-  // Urdu script exists, but no Urdu voice is installed on device: fallback to best available voice
-  if (!urduVoice) {
-    return [
-      {
-        text: cleaned,
-        lang: englishVoice?.lang || 'en-US',
-        voice: englishVoice,
-        isUrdu: false,
-      },
-    ];
-  }
-
-  // Split mixed Urdu + English sentence into contiguous language runs
-  const rawTokens =
-    cleaned.match(
-      /[\u0620-\u065F\u066E-\u06D3\u06D5-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF\u200C\u200D]+|[A-Za-z0-9][A-Za-z0-9.,:;'%-]*|\s+|[^\s]/g,
-    ) ?? [cleaned];
-
-  const runs: SpeechRun[] = [];
-
-  for (const token of rawTokens) {
-    if (!token) continue;
-
-    if (/^\s+$/.test(token)) {
-      if (runs.length > 0) {
-        runs[runs.length - 1].text += ' ';
-      }
-      continue;
-    }
-
-    const tokenIsUrdu = URDU_LETTER_REGEX.test(token);
-    const tokenIsLatin = LATIN_OR_DIGIT_REGEX.test(token);
-
-    if (!tokenIsUrdu && !tokenIsLatin) {
-      // Neutral punctuation attaches to current run so no silent/empty runs exist
-      if (runs.length > 0) {
-        runs[runs.length - 1].text += token;
-      }
-      continue;
-    }
-
-    const targetIsUrdu = tokenIsUrdu;
-    const last = runs[runs.length - 1];
-
-    if (last && last.isUrdu === targetIsUrdu) {
-      last.text += token;
-    } else {
-      runs.push({
-        text: token,
-        lang: targetIsUrdu ? urduVoice.lang || 'ur-PK' : englishVoice?.lang || 'en-US',
-        voice: targetIsUrdu ? urduVoice : englishVoice,
-        isUrdu: targetIsUrdu,
-      });
-    }
-  }
-
-  return runs
-    .map((r) => ({ ...r, text: r.text.trim() }))
-    .filter((r) => r.text.length > 0);
 }

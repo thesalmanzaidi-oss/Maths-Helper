@@ -25,20 +25,24 @@ import { ImageCropModal } from './components/ImageCropModal';
 import { MathBlock, MathText } from './components/MathText';
 import {
   analyzePageContent,
+  detectQuestionLanguage,
   extractPageText,
   FriendlyRequestError,
+  generateVoiceNarration,
   solveExerciseQuestion,
   type ExplanationLanguage,
   type SolveQuestionResponse,
+  type VoiceLanguage,
+  type VoiceNarrationCache,
 } from './utils/api';
 import { blobToBase64 } from './utils/cropUtils';
 import {
-  buildSolutionSpeechSegments,
+  buildVoiceSegmentsFromSolution,
   containsUrduText,
-  findEnglishVoice,
-  findUrduVoice,
+  getEnglishVoices,
+  getHindiVoices,
   isSpeechSynthesisSupported,
-  splitIntoSpeechRuns,
+  resolveVoiceForSelection,
   type VoiceSegmentItem,
 } from './utils/voiceTeaching';
 import { downloadSolutionsAsWord, type ExportQuestionItem } from './utils/wordExport';
@@ -98,6 +102,8 @@ interface QuestionSolveState {
   solution?: SolveQuestionResponse;
   errorMessage?: string;
   isOfflineError?: boolean;
+  cachedHindiNarration?: VoiceNarrationCache;
+  cachedEnglishNarration?: VoiceNarrationCache;
 }
 
 interface FriendlyErrorState {
@@ -112,57 +118,12 @@ interface VoiceSessionState {
   segmentIndex: number;
   stepIndex: number;
   segments: VoiceSegmentItem[];
-  language: ExplanationLanguage;
+  voiceLanguage: VoiceLanguage;
   status: 'playing' | 'paused';
-  fallbackNotice: boolean;
+  hindiFallbackNote: boolean;
 }
 
-const VOICE_SPEED_OPTIONS = [0.75, 1, 1.25, 1.5];
-
-function LanguageToggle({
-  value,
-  onChange,
-  disabled = false,
-}: {
-  value: ExplanationLanguage;
-  onChange: (lang: ExplanationLanguage) => void;
-  disabled?: boolean;
-}) {
-  return (
-    <div
-      role="group"
-      aria-label="Explanation language"
-      className="inline-flex items-center p-1 rounded-xl bg-slate-100 border border-slate-200/80 shrink-0"
-    >
-      <button
-        type="button"
-        disabled={disabled}
-        aria-pressed={value === 'en'}
-        onClick={() => onChange('en')}
-        className={`px-3 py-1.5 min-h-[34px] text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
-          value === 'en'
-            ? 'bg-white text-slate-900 shadow-xs'
-            : 'text-slate-600 hover:text-slate-900'
-        }`}
-      >
-        English
-      </button>
-      <button
-        type="button"
-        disabled={disabled}
-        aria-pressed={value === 'ur'}
-        onClick={() => onChange('ur')}
-        className={`px-3 py-1.5 min-h-[34px] text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
-          value === 'ur'
-            ? 'bg-white text-teal-800 shadow-xs'
-            : 'text-slate-600 hover:text-slate-900'
-        }`}
-      >
-        اردو
-      </button>
-    </div>
-  );
-}
+const VOICE_SPEED_OPTIONS = [0.75, 0.9, 1, 1.25];
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -229,7 +190,6 @@ function formatAllSolutionsForCopy(
 
 export default function App() {
   const [stage, setStage] = useState<AppStage>('upload');
-  const [language, setLanguage] = useState<ExplanationLanguage>('en');
 
   // Stage 1 state
   const [typedProblem, setTypedProblem] = useState('');
@@ -241,6 +201,7 @@ export default function App() {
   const [stage1Error, setStage1Error] = useState<FriendlyErrorState | null>(null);
 
   // Stage 2 state (Review)
+  const [detectedPageLanguage, setDetectedPageLanguage] = useState<ExplanationLanguage>('en');
   const [methodSummary, setMethodSummary] = useState('');
   const [methodGuide, setMethodGuide] = useState('');
   const [workedExamples, setWorkedExamples] = useState<string[]>([]);
@@ -257,11 +218,16 @@ export default function App() {
   const [downloadingWord, setDownloadingWord] = useState(false);
   const [wordError, setWordError] = useState<string | null>(null);
   const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [voiceLanguage, setVoiceLanguage] = useState<VoiceLanguage>('en');
+  const [selectedEnglishVoiceURI, setSelectedEnglishVoiceURI] = useState<string>('');
+  const [selectedHindiVoiceURI, setSelectedHindiVoiceURI] = useState<string>('');
+  const [preparingVoiceQuestionId, setPreparingVoiceQuestionId] = useState<string | null>(null);
   const [voiceSession, setVoiceSession] = useState<VoiceSessionState | null>(null);
   const [speechRate, setSpeechRate] = useState<number>(1);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const voiceAbortRef = useRef<AbortController | null>(null);
   const previewUrlsRef = useRef<string[]>([]);
   const voiceTokenRef = useRef<number>(0);
 
@@ -274,9 +240,7 @@ export default function App() {
 
     const loadVoices = () => {
       const list = window.speechSynthesis.getVoices();
-      if (list.length > 0) {
-        setAvailableVoices(list);
-      }
+      setAvailableVoices(list);
     };
 
     loadVoices();
@@ -290,6 +254,7 @@ export default function App() {
     return () => {
       previewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
       abortControllerRef.current?.abort();
+      voiceAbortRef.current?.abort();
       voiceTokenRef.current += 1;
       if (isSpeechSynthesisSupported()) {
         window.speechSynthesis.cancel();
@@ -299,6 +264,9 @@ export default function App() {
 
   const stopVoiceTeaching = () => {
     voiceTokenRef.current += 1;
+    voiceAbortRef.current?.abort();
+    voiceAbortRef.current = null;
+    setPreparingVoiceQuestionId(null);
     if (isSpeechSynthesisSupported()) {
       window.speechSynthesis.cancel();
     }
@@ -310,8 +278,9 @@ export default function App() {
     questionNumber: string,
     segments: VoiceSegmentItem[],
     segmentIndex: number,
-    solutionLanguage: ExplanationLanguage,
+    targetVoiceLanguage: VoiceLanguage,
     rateToUse: number,
+    preferredVoiceURI?: string,
   ) => {
     if (!isSpeechSynthesisSupported() || segmentIndex < 0 || segmentIndex >= segments.length) {
       stopVoiceTeaching();
@@ -324,12 +293,18 @@ export default function App() {
 
     const freshVoices = window.speechSynthesis.getVoices();
     const voicesPool = freshVoices.length > 0 ? freshVoices : availableVoices;
-    const urduVoice = findUrduVoice(voicesPool);
-    const englishVoice = findEnglishVoice(voicesPool);
+    const activeVoiceURI =
+      preferredVoiceURI ??
+      (targetVoiceLanguage === 'hi' ? selectedHindiVoiceURI : selectedEnglishVoiceURI);
+
+    const { voice, isHindiFallbackToEnglish } = resolveVoiceForSelection(
+      voicesPool,
+      targetVoiceLanguage,
+      activeVoiceURI,
+    );
 
     const segment = segments[segmentIndex];
-    const segmentHasUrdu = containsUrduText(segment.text);
-    const showFallbackNote = solutionLanguage === 'ur' && segmentHasUrdu && !urduVoice;
+    const sentences = segment.sentences;
 
     setVoiceSession({
       questionId,
@@ -337,27 +312,21 @@ export default function App() {
       segmentIndex,
       stepIndex: segment.stepIndex,
       segments,
-      language: solutionLanguage,
+      voiceLanguage: targetVoiceLanguage,
       status: 'playing',
-      fallbackNotice: showFallbackNote,
+      hindiFallbackNote: isHindiFallbackToEnglish,
     });
 
-    const runs = splitIntoSpeechRuns(
-      segment.text,
-      solutionLanguage,
-      urduVoice,
-      englishVoice,
-    );
-
-    if (runs.length === 0) {
+    if (sentences.length === 0) {
       if (segmentIndex + 1 < segments.length) {
         speakVoiceSegment(
           questionId,
           questionNumber,
           segments,
           segmentIndex + 1,
-          solutionLanguage,
+          targetVoiceLanguage,
           rateToUse,
+          preferredVoiceURI,
         );
       } else {
         setVoiceSession(null);
@@ -365,57 +334,155 @@ export default function App() {
       return;
     }
 
-    runs.forEach((run, runIdx) => {
-      const utterance = new SpeechSynthesisUtterance(run.text);
-      if (run.voice) {
-        utterance.voice = run.voice;
+    const speakSentenceAt = (sentenceIdx: number) => {
+      if (voiceTokenRef.current !== token) return;
+      if (sentenceIdx >= sentences.length) {
+        if (segmentIndex + 1 < segments.length) {
+          speakVoiceSegment(
+            questionId,
+            questionNumber,
+            segments,
+            segmentIndex + 1,
+            targetVoiceLanguage,
+            rateToUse,
+            preferredVoiceURI,
+          );
+        } else {
+          setVoiceSession(null);
+        }
+        return;
       }
-      utterance.lang = run.lang;
+
+      const sentence = sentences[sentenceIdx];
+      const utterance = new SpeechSynthesisUtterance(sentence);
+      if (voice) {
+        utterance.voice = voice;
+        utterance.lang = voice.lang;
+      } else {
+        utterance.lang = targetVoiceLanguage === 'hi' && !isHindiFallbackToEnglish ? 'hi-IN' : 'en-US';
+      }
       utterance.rate = rateToUse;
 
-      if (runIdx === runs.length - 1) {
-        utterance.onend = () => {
-          if (voiceTokenRef.current !== token) return;
-          if (segmentIndex + 1 < segments.length) {
-            speakVoiceSegment(
-              questionId,
-              questionNumber,
-              segments,
-              segmentIndex + 1,
-              solutionLanguage,
-              rateToUse,
-            );
-          } else {
-            setVoiceSession(null);
-          }
-        };
-      }
-
-      utterance.onerror = () => {
+      utterance.onend = () => {
         if (voiceTokenRef.current !== token) return;
+        speakSentenceAt(sentenceIdx + 1);
+      };
+
+      utterance.onerror = (event) => {
+        if (voiceTokenRef.current !== token) return;
+        if (event.error === 'interrupted' || event.error === 'canceled') {
+          return;
+        }
+        console.error('[Maths Helper] SpeechSynthesis error:', event.error);
         setVoiceSession(null);
       };
 
-      window.speechSynthesis.speak(utterance);
-    });
+      try {
+        window.speechSynthesis.speak(utterance);
+      } catch (err) {
+        console.error('[Maths Helper] SpeechSynthesis speak failed:', err);
+        setVoiceSession(null);
+      }
+    };
+
+    speakSentenceAt(0);
   };
 
-  const handleStartVoiceTeaching = (
-    questionId: string,
-    questionNumber: string,
-    solution: SolveQuestionResponse,
+  const handlePlayFromStep = async (
+    item: QuestionSolveState,
+    startStepIndex: number,
+    overrides?: {
+      voiceLanguage?: VoiceLanguage;
+      voiceURI?: string;
+      rate?: number;
+    },
   ) => {
-    if (!isSpeechSynthesisSupported()) return;
-    const segments = buildSolutionSpeechSegments(solution);
+    if (!isSpeechSynthesisSupported() || !item.solution) return;
+    const solution = item.solution;
+    const targetVoiceLang = overrides?.voiceLanguage ?? voiceLanguage;
+    const rateToUse = overrides?.rate ?? speechRate;
+    const preferredVoiceURI =
+      overrides?.voiceURI ??
+      (targetVoiceLang === 'hi' ? selectedHindiVoiceURI : selectedEnglishVoiceURI);
+
+    voiceTokenRef.current += 1;
+    const activeToken = voiceTokenRef.current;
+    voiceAbortRef.current?.abort();
+    const controller = new AbortController();
+    voiceAbortRef.current = controller;
+
+    // Must cancel any prior speech synchronously on user tap
+    window.speechSynthesis.cancel();
+
+    let narrationCache: VoiceNarrationCache | undefined;
+
+    if (solution.language === 'en' && targetVoiceLang === 'hi') {
+      if (item.cachedHindiNarration) {
+        narrationCache = item.cachedHindiNarration;
+      } else {
+        setPreparingVoiceQuestionId(item.id);
+        try {
+          narrationCache = await generateVoiceNarration(solution, 'hi', controller.signal);
+          if (voiceTokenRef.current !== activeToken || controller.signal.aborted) return;
+          setSolveStates((prev) =>
+            prev.map((s) =>
+              s.id === item.id ? { ...s, cachedHindiNarration: narrationCache } : s,
+            ),
+          );
+        } catch (err) {
+          if (controller.signal.aborted) return;
+          console.error('[Maths Helper] Hindi voice narration fallback:', err);
+          narrationCache = undefined;
+        } finally {
+          if (voiceTokenRef.current === activeToken) {
+            setPreparingVoiceQuestionId(null);
+          }
+        }
+      }
+    } else if (solution.language === 'ur' && targetVoiceLang === 'en') {
+      if (item.cachedEnglishNarration) {
+        narrationCache = item.cachedEnglishNarration;
+      } else {
+        setPreparingVoiceQuestionId(item.id);
+        try {
+          narrationCache = await generateVoiceNarration(solution, 'en', controller.signal);
+          if (voiceTokenRef.current !== activeToken || controller.signal.aborted) return;
+          setSolveStates((prev) =>
+            prev.map((s) =>
+              s.id === item.id ? { ...s, cachedEnglishNarration: narrationCache } : s,
+            ),
+          );
+        } catch (err) {
+          if (controller.signal.aborted) return;
+          console.error('[Maths Helper] English voice narration fallback:', err);
+          narrationCache = undefined;
+        } finally {
+          if (voiceTokenRef.current === activeToken) {
+            setPreparingVoiceQuestionId(null);
+          }
+        }
+      }
+    }
+
+    if (voiceTokenRef.current !== activeToken || controller.signal.aborted) return;
+
+    const segments = buildVoiceSegmentsFromSolution(solution, targetVoiceLang, narrationCache);
     if (segments.length === 0) return;
 
-    const solutionLang: ExplanationLanguage =
-      solution.language === 'ur' ||
-      solution.steps.some((s) => containsUrduText(s.title) || containsUrduText(s.explanation))
-        ? 'ur'
-        : 'en';
+    const targetSegmentIndex = Math.max(
+      0,
+      segments.findIndex((seg) => seg.stepIndex === startStepIndex),
+    );
 
-    speakVoiceSegment(questionId, questionNumber, segments, 0, solutionLang, speechRate);
+    speakVoiceSegment(
+      item.id,
+      solution.number || item.number,
+      segments,
+      targetSegmentIndex,
+      targetVoiceLang,
+      rateToUse,
+      preferredVoiceURI,
+    );
   };
 
   const handlePauseVoiceTeaching = () => {
@@ -439,7 +506,7 @@ export default function App() {
       voiceSession.questionNumber,
       voiceSession.segments,
       targetIndex,
-      voiceSession.language,
+      voiceSession.voiceLanguage,
       speechRate,
     );
   };
@@ -452,8 +519,39 @@ export default function App() {
         voiceSession.questionNumber,
         voiceSession.segments,
         voiceSession.segmentIndex,
-        voiceSession.language,
+        voiceSession.voiceLanguage,
         newRate,
+      );
+    }
+  };
+
+  const handleChangeVoiceLanguage = (nextLang: VoiceLanguage) => {
+    setVoiceLanguage(nextLang);
+    if (voiceSession) {
+      const activeItem = solveStates.find((s) => s.id === voiceSession.questionId);
+      if (activeItem?.solution) {
+        void handlePlayFromStep(activeItem, voiceSession.stepIndex, {
+          voiceLanguage: nextLang,
+        });
+      }
+    }
+  };
+
+  const handleChangeVoiceSelection = (nextURI: string) => {
+    if (voiceLanguage === 'hi') {
+      setSelectedHindiVoiceURI(nextURI);
+    } else {
+      setSelectedEnglishVoiceURI(nextURI);
+    }
+    if (voiceSession) {
+      speakVoiceSegment(
+        voiceSession.questionId,
+        voiceSession.questionNumber,
+        voiceSession.segments,
+        voiceSession.segmentIndex,
+        voiceSession.voiceLanguage,
+        speechRate,
+        nextURI,
       );
     }
   };
@@ -615,7 +713,6 @@ export default function App() {
     questionsToSolve: ReviewQuestionItem[],
     guide: string,
     examples: string[],
-    targetLanguage: ExplanationLanguage = language,
   ) => {
     stopVoiceTeaching();
     abortControllerRef.current?.abort();
@@ -660,7 +757,6 @@ export default function App() {
               questionText: q.text,
               methodGuide: guide,
               examples,
-              language: targetLanguage,
             },
             controller.signal,
           );
@@ -718,10 +814,7 @@ export default function App() {
     }
   };
 
-  const handleRetrySingleQuestion = async (
-    qId: string,
-    targetLanguage: ExplanationLanguage = language,
-  ) => {
+  const handleRetrySingleQuestion = async (qId: string) => {
     const target = solveStates.find((s) => s.id === qId);
     if (!target || target.status === 'solving') return;
 
@@ -735,7 +828,14 @@ export default function App() {
     setSolveStates((prev) =>
       prev.map((item) =>
         item.id === qId
-          ? { ...item, status: 'solving', errorMessage: undefined, isOfflineError: false }
+          ? {
+              ...item,
+              status: 'solving',
+              errorMessage: undefined,
+              isOfflineError: false,
+              cachedHindiNarration: undefined,
+              cachedEnglishNarration: undefined,
+            }
           : item,
       ),
     );
@@ -747,7 +847,6 @@ export default function App() {
           questionText: target.questionText,
           methodGuide,
           examples: workedExamples,
-          language: targetLanguage,
         },
         controller.signal,
       );
@@ -779,17 +878,6 @@ export default function App() {
         ),
       );
     }
-  };
-
-  const handleResolveAllInLanguage = async (targetLanguage: ExplanationLanguage) => {
-    if (solvingProgress || solveStates.length === 0) return;
-    const itemsToSolve: ReviewQuestionItem[] = solveStates.map((s) => ({
-      id: s.id,
-      number: s.number,
-      text: s.questionText,
-      selected: true,
-    }));
-    await startSolvingQuestions(itemsToSolve, methodGuide, workedExamples, targetLanguage);
   };
 
   const handlePrimaryStage1Action = async () => {
@@ -869,6 +957,7 @@ export default function App() {
         selected: true,
       }));
 
+      setDetectedPageLanguage(analysis.detectedLanguage);
       setMethodSummary(analysis.methodSummary);
       setMethodGuide(analysis.methodGuide);
       setWorkedExamples(analysis.examples);
@@ -921,6 +1010,7 @@ export default function App() {
     setInputNotice(null);
     setExtractStatusText(null);
     setStage1Error(null);
+    setDetectedPageLanguage('en');
     setMethodSummary('');
     setMethodGuide('');
     setWorkedExamples([]);
@@ -986,6 +1076,26 @@ export default function App() {
     uploadedImages.length > 0 ||
     Boolean(inputNotice) ||
     Boolean(stage1Error);
+
+  const detectedStage1Lang = detectQuestionLanguage(typedProblem);
+  const detectedReviewLang: ExplanationLanguage = reviewQuestions.some(
+    (q) => q.selected && detectQuestionLanguage(q.text) === 'ur',
+  )
+    ? 'ur'
+    : detectedPageLanguage;
+
+  const englishVoices = getEnglishVoices(availableVoices);
+  const hindiVoices = getHindiVoices(availableVoices);
+  const activeVoicePool = voiceLanguage === 'hi' ? hindiVoices : englishVoices;
+  const activeSelectedVoiceURI =
+    voiceLanguage === 'hi' ? selectedHindiVoiceURI : selectedEnglishVoiceURI;
+  const voicePreviewResolution = resolveVoiceForSelection(
+    availableVoices,
+    voiceLanguage,
+    activeSelectedVoiceURI,
+  );
+  const showHindiMissingDeviceNote =
+    voiceLanguage === 'hi' && availableVoices.length > 0 && hindiVoices.length === 0;
 
   return (
     <div className="min-h-screen bg-[#F7FAFC] text-slate-900 flex flex-col">
@@ -1237,19 +1347,8 @@ export default function App() {
                 </div>
               )}
 
-              {/* Explanation Language + Primary Action Row */}
-              <div className="space-y-3 pt-1">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-sm font-medium text-slate-600">
-                    Explanation language
-                  </span>
-                  <LanguageToggle
-                    value={language}
-                    onChange={setLanguage}
-                    disabled={isBusyStage1}
-                  />
-                </div>
-
+              {/* Primary Action Row */}
+              <div className="space-y-2.5 pt-1">
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
                   <button
                     type="button"
@@ -1281,6 +1380,13 @@ export default function App() {
                     <span>Clear</span>
                   </button>
                 </div>
+
+                <p className="text-xs text-slate-500">
+                  Solution language:{' '}
+                  <span className="font-medium text-slate-700">
+                    {detectedStage1Lang === 'ur' ? 'Urdu' : 'English'} (auto)
+                  </span>
+                </p>
               </div>
             </section>
 
@@ -1352,7 +1458,14 @@ export default function App() {
 
               {methodSummary ? (
                 <div className="space-y-3">
-                  <p className="text-base text-slate-700 leading-relaxed">
+                  <p
+                    dir={containsUrduText(methodSummary) ? 'rtl' : 'ltr'}
+                    className={
+                      containsUrduText(methodSummary)
+                        ? 'font-urdu bidi-plaintext text-right text-slate-800'
+                        : 'text-base text-slate-700 leading-relaxed'
+                    }
+                  >
                     {methodSummary}
                   </p>
                   {workedExamples.length > 0 && (
@@ -1457,6 +1570,7 @@ export default function App() {
 
                       <textarea
                         value={q.text}
+                        dir={containsUrduText(q.text) ? 'rtl' : 'ltr'}
                         onChange={(e) => {
                           const val = e.target.value;
                           setReviewQuestions((prev) =>
@@ -1467,7 +1581,9 @@ export default function App() {
                         }}
                         placeholder="Enter maths question..."
                         rows={2}
-                        className="w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-base text-slate-900 focus:bg-white focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 resize-y"
+                        className={`w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-base text-slate-900 focus:bg-white focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20 resize-y ${
+                          containsUrduText(q.text) ? 'font-urdu text-right' : ''
+                        }`}
                       />
                     </div>
                   </li>
@@ -1488,19 +1604,12 @@ export default function App() {
                 </div>
               )}
 
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-                <div className="flex items-center justify-between sm:justify-start gap-2.5">
-                  <span className="text-sm font-medium text-slate-600 sm:hidden">
-                    Explanation language
-                  </span>
-                  <LanguageToggle value={language} onChange={setLanguage} />
-                </div>
-
+              <div className="space-y-2.5">
                 <button
                   type="button"
                   disabled={selectedReviewCount === 0 || tooManySelected}
                   onClick={handleSolveSelectedFromReview}
-                  className="flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-display font-semibold text-base px-6 py-3 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-display font-semibold text-base px-6 py-3 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <Sparkles className="w-5 h-5" aria-hidden="true" />
                   <span>
@@ -1508,6 +1617,13 @@ export default function App() {
                     {selectedReviewCount === 1 ? 'Question' : 'Questions'}
                   </span>
                 </button>
+
+                <p className="text-xs text-slate-500">
+                  Solution language:{' '}
+                  <span className="font-medium text-slate-700">
+                    {detectedReviewLang === 'ur' ? 'Urdu' : 'English'} (auto)
+                  </span>
+                </p>
               </div>
             </div>
           </section>
@@ -1537,31 +1653,6 @@ export default function App() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <LanguageToggle
-                  value={language}
-                  onChange={setLanguage}
-                  disabled={Boolean(solvingProgress)}
-                />
-
-                {!solvingProgress &&
-                  solveStates.some(
-                    (s) =>
-                      s.status === 'done' &&
-                      s.solution?.isMathsProblem &&
-                      s.solution.language !== language,
-                  ) && (
-                    <button
-                      type="button"
-                      onClick={() => handleResolveAllInLanguage(language)}
-                      className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <RotateCcw className="w-4 h-4" aria-hidden="true" />
-                      <span>
-                        Re-solve in {language === 'ur' ? 'Urdu' : 'English'}
-                      </span>
-                    </button>
-                  )}
-
                 {!cameFromDirectText && reviewQuestions.length > 0 && (
                   <button
                     type="button"
@@ -1587,131 +1678,196 @@ export default function App() {
               </div>
             </div>
 
-            {/* Active Voice Teaching Bar */}
-            {voiceSession && (
-              <div
-                aria-label="Voice teaching controls"
-                className="bg-white border border-teal-200 rounded-2xl p-4 shadow-xs space-y-3"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Volume2 className="w-4 h-4 text-teal-700 shrink-0" aria-hidden="true" />
-                    <span className="text-sm font-semibold text-slate-900 whitespace-nowrap">
-                      Voice Teaching
-                    </span>
-                    <span className="text-slate-300" aria-hidden="true">
-                      ·
-                    </span>
-                    <span className="text-sm text-teal-800 font-medium truncate">
-                      Question {voiceSession.questionNumber} ·{' '}
-                      {voiceSession.segments[voiceSession.segmentIndex]?.label}
-                    </span>
+            {/* Voice Teaching Controls */}
+            {isSpeechSynthesisSupported() &&
+              (solvedItemsForExport.some(
+                (item) => !item.solution.missingDiagramNote && item.solution.steps.length > 0,
+              ) ||
+                Boolean(voiceSession)) && (
+                <div
+                  aria-label="Voice teaching controls"
+                  className={`bg-white border rounded-2xl p-4 shadow-xs space-y-3 ${
+                    voiceSession ? 'border-teal-300' : 'border-slate-200'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900 whitespace-nowrap">
+                        <Volume2 className="w-4 h-4 text-teal-700 shrink-0" aria-hidden="true" />
+                        <span>Voice:</span>
+                      </span>
+
+                      <div
+                        role="group"
+                        aria-label="Voice language"
+                        className="inline-flex items-center p-1 rounded-xl bg-slate-100 border border-slate-200/80 shrink-0"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={voiceLanguage === 'en'}
+                          onClick={() => handleChangeVoiceLanguage('en')}
+                          className={`px-3 py-1 min-h-[32px] text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            voiceLanguage === 'en'
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          English
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={voiceLanguage === 'hi'}
+                          onClick={() => handleChangeVoiceLanguage('hi')}
+                          className={`px-3 py-1 min-h-[32px] text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            voiceLanguage === 'hi'
+                              ? 'bg-white text-teal-800 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Hindi
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 min-w-0 flex-1 sm:flex-initial justify-end">
+                      <label htmlFor="voice-select" className="sr-only">
+                        Select voice
+                      </label>
+                      <select
+                        id="voice-select"
+                        value={
+                          activeVoicePool.length > 0
+                            ? voicePreviewResolution.voice?.voiceURI || ''
+                            : ''
+                        }
+                        disabled={activeVoicePool.length === 0}
+                        onChange={(e) => handleChangeVoiceSelection(e.target.value)}
+                        className="max-w-[230px] w-full sm:w-auto rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 focus:bg-white focus:border-teal-600 focus:outline-none disabled:opacity-60"
+                      >
+                        {activeVoicePool.length > 0 ? (
+                          activeVoicePool.map((v) => (
+                            <option key={v.voiceURI} value={v.voiceURI}>
+                              {v.name} ({v.lang})
+                            </option>
+                          ))
+                        ) : (
+                          <option value="">
+                            {voicePreviewResolution.voice
+                              ? `Fallback: ${voicePreviewResolution.voice.name}`
+                              : 'Default device voice'}
+                          </option>
+                        )}
+                      </select>
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={voiceSession.segmentIndex <= 0}
-                      onClick={() => handleStepVoiceTeaching(-1)}
-                      aria-label="Previous step"
-                      className="min-h-[38px] inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      <SkipBack className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Prev</span>
-                    </button>
+                  {voiceSession && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                      <span className="text-sm text-teal-800 font-medium truncate">
+                        Question {voiceSession.questionNumber} ·{' '}
+                        {voiceSession.segments[voiceSession.segmentIndex]?.label}
+                      </span>
 
-                    {voiceSession.status === 'playing' ? (
-                      <button
-                        type="button"
-                        onClick={handlePauseVoiceTeaching}
-                        aria-label="Pause voice teaching"
-                        className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Pause className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Pause</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={handleResumeVoiceTeaching}
-                        aria-label="Resume voice teaching"
-                        className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Play className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Resume</span>
-                      </button>
-                    )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={voiceSession.segmentIndex <= 0}
+                          onClick={() => handleStepVoiceTeaching(-1)}
+                          aria-label="Previous step"
+                          className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <SkipBack className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Previous</span>
+                        </button>
 
-                    <button
-                      type="button"
-                      disabled={
-                        voiceSession.segmentIndex >= voiceSession.segments.length - 1
-                      }
-                      onClick={() => handleStepVoiceTeaching(1)}
-                      aria-label="Next step"
-                      className="min-h-[38px] inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      <span>Next</span>
-                      <SkipForward className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
+                        {voiceSession.status === 'playing' ? (
+                          <button
+                            type="button"
+                            onClick={handlePauseVoiceTeaching}
+                            aria-label="Pause voice teaching"
+                            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Pause className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Pause</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={handleResumeVoiceTeaching}
+                            aria-label="Resume voice teaching"
+                            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Resume</span>
+                          </button>
+                        )}
 
-                    <button
-                      type="button"
-                      onClick={stopVoiceTeaching}
-                      aria-label="Stop voice teaching"
-                      className="min-h-[38px] inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-red-50 hover:text-red-700 hover:border-red-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Square className="w-3 h-3" aria-hidden="true" />
-                      <span>Stop</span>
-                    </button>
-                  </div>
-                </div>
+                        <button
+                          type="button"
+                          disabled={
+                            voiceSession.segmentIndex >= voiceSession.segments.length - 1
+                          }
+                          onClick={() => handleStepVoiceTeaching(1)}
+                          aria-label="Next step"
+                          className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <span>Next</span>
+                          <SkipForward className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs font-medium text-slate-500 mr-1">Speed:</span>
-                    {VOICE_SPEED_OPTIONS.map((rate) => (
-                      <button
-                        key={rate}
-                        type="button"
-                        onClick={() => handleChangeSpeechRate(rate)}
-                        className={`px-2.5 py-1 text-xs font-mono-nums font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          speechRate === rate
-                            ? 'bg-teal-600 text-white'
-                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                        }`}
-                      >
-                        {rate}x
-                      </button>
-                    ))}
-                  </div>
-
-                  {voiceSession.fallbackNotice && (
-                    <p className="text-xs text-amber-800">
-                      Urdu voice is not available on this device. Reading in English voice instead.
-                    </p>
+                        <button
+                          type="button"
+                          onClick={stopVoiceTeaching}
+                          aria-label="Stop voice teaching"
+                          className="min-h-[36px] inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-red-50 hover:text-red-700 hover:border-red-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Square className="w-3 h-3" aria-hidden="true" />
+                          <span>Stop</span>
+                        </button>
+                      </div>
+                    </div>
                   )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-slate-500 mr-1">Speed:</span>
+                      {VOICE_SPEED_OPTIONS.map((rate) => (
+                        <button
+                          key={rate}
+                          type="button"
+                          onClick={() => handleChangeSpeechRate(rate)}
+                          className={`px-2.5 py-1 text-xs font-mono-nums font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            speechRate === rate
+                              ? 'bg-teal-600 text-white'
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          }`}
+                        >
+                          {rate}x
+                        </button>
+                      ))}
+                    </div>
+
+                    {(showHindiMissingDeviceNote || voiceSession?.hindiFallbackNote) && (
+                      <p className="text-xs text-amber-800">
+                        Hindi voice is not available on this device.
+                      </p>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
             {/* Each Question Solution Card */}
             <div className="space-y-5">
               {solveStates.map((item) => {
-                const isUrduSolution =
-                  item.solution?.language === 'ur' ||
-                  Boolean(
-                    item.solution?.steps.some(
-                      (s) =>
-                        containsUrduText(s.title) || containsUrduText(s.explanation),
-                    ),
-                  );
                 const isVoiceActiveForCard = voiceSession?.questionId === item.id;
-                const needsResolveInSelectedLanguage =
+                const isPreparingVoiceForCard = preparingVoiceQuestionId === item.id;
+                const questionIsUrdu = containsUrduText(item.questionText);
+                const canListen =
+                  isSpeechSynthesisSupported() &&
                   item.status === 'done' &&
-                  item.solution?.isMathsProblem &&
-                  item.solution.language !== language &&
-                  !solvingProgress;
+                  Boolean(item.solution?.isMathsProblem) &&
+                  !item.solution?.missingDiagramNote &&
+                  (item.solution?.steps.length ?? 0) > 0;
 
                 return (
                   <article
@@ -1739,55 +1895,54 @@ export default function App() {
                             <span className="text-xs text-slate-400">Waiting...</span>
                           )}
 
-                          {needsResolveInSelectedLanguage && (
+                          {canListen && (
                             <button
                               type="button"
-                              onClick={() => handleRetrySingleQuestion(item.id, language)}
-                              className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                              disabled={isPreparingVoiceForCard}
+                              onClick={() => {
+                                if (isVoiceActiveForCard) {
+                                  stopVoiceTeaching();
+                                } else {
+                                  void handlePlayFromStep(item, 0);
+                                }
+                              }}
+                              className={`min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                                isVoiceActiveForCard
+                                  ? 'bg-teal-600 text-white hover:bg-teal-700'
+                                  : 'bg-slate-100 text-slate-700 hover:bg-teal-50 hover:text-teal-800'
+                              }`}
                             >
-                              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                              {isPreparingVoiceForCard ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
                               <span>
-                                Re-solve in {language === 'ur' ? 'Urdu' : 'English'}
+                                {isPreparingVoiceForCard
+                                  ? 'Preparing voice...'
+                                  : isVoiceActiveForCard
+                                    ? 'Stop Voice'
+                                    : 'Listen to Solution'}
                               </span>
                             </button>
                           )}
-
-                          {isSpeechSynthesisSupported() &&
-                            item.status === 'done' &&
-                            item.solution?.isMathsProblem &&
-                            !item.solution.missingDiagramNote &&
-                            item.solution.steps.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (isVoiceActiveForCard) {
-                                    stopVoiceTeaching();
-                                  } else if (item.solution) {
-                                    handleStartVoiceTeaching(
-                                      item.id,
-                                      item.solution.number || item.number,
-                                      item.solution,
-                                    );
-                                  }
-                                }}
-                                className={`min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                                  isVoiceActiveForCard
-                                    ? 'bg-teal-600 text-white hover:bg-teal-700'
-                                    : 'bg-slate-100 text-slate-700 hover:bg-teal-50 hover:text-teal-800'
-                                }`}
-                              >
-                                <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
-                                <span>{isVoiceActiveForCard ? 'Stop Voice' : 'Listen'}</span>
-                              </button>
-                            )}
                         </div>
                       </div>
-                      <p
-                        dir="ltr"
-                        className="ltr-isolate text-base sm:text-lg font-medium text-slate-900 leading-relaxed"
-                      >
-                        <MathText text={item.questionText} dir="ltr" />
-                      </p>
+                      {questionIsUrdu ? (
+                        <p
+                          dir="rtl"
+                          className="font-urdu bidi-plaintext text-right font-medium text-slate-900"
+                        >
+                          <MathText text={item.questionText} dir="rtl" />
+                        </p>
+                      ) : (
+                        <p
+                          dir="ltr"
+                          className="ltr-isolate text-base sm:text-lg font-medium text-slate-900 leading-relaxed"
+                        >
+                          <MathText text={item.questionText} dir="ltr" />
+                        </p>
+                      )}
                     </div>
 
                     {/* Error on this question only */}
@@ -1815,7 +1970,7 @@ export default function App() {
 
                         <button
                           type="button"
-                          onClick={() => handleRetrySingleQuestion(item.id, language)}
+                          onClick={() => handleRetrySingleQuestion(item.id)}
                           className="min-h-[40px] px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           Retry this question
@@ -1838,37 +1993,62 @@ export default function App() {
                           </div>
                         ) : item.solution.missingDiagramNote ? (
                           <div className="space-y-3">
-                            {item.solution.methodUsed && (
-                              <p className="text-sm text-teal-800 font-medium">
-                                Method used: {item.solution.methodUsed}
-                              </p>
-                            )}
+                            {item.solution.methodUsed &&
+                              (containsUrduText(item.solution.methodUsed) ? (
+                                <p
+                                  dir="rtl"
+                                  className="font-urdu bidi-plaintext text-right text-sm text-teal-800 font-medium"
+                                >
+                                  <MathText text={item.solution.methodUsed} dir="rtl" />
+                                </p>
+                              ) : (
+                                <p className="text-sm text-teal-800 font-medium">
+                                  Method used: {item.solution.methodUsed}
+                                </p>
+                              ))}
                             <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 flex items-start gap-2.5 text-sm sm:text-base text-amber-950">
                               <AlertCircle
                                 className="w-5 h-5 text-amber-600 shrink-0 mt-0.5"
                                 aria-hidden="true"
                               />
-                              <p className="leading-relaxed">
+                              <p
+                                dir={
+                                  containsUrduText(item.solution.missingDiagramNote)
+                                    ? 'rtl'
+                                    : 'ltr'
+                                }
+                                className={
+                                  containsUrduText(item.solution.missingDiagramNote)
+                                    ? 'font-urdu bidi-plaintext text-right flex-1'
+                                    : 'leading-relaxed'
+                                }
+                              >
                                 {item.solution.missingDiagramNote}
                               </p>
                             </div>
                           </div>
                         ) : (
                           <div className="space-y-5">
-                            {item.solution.methodUsed && (
-                              <p className="text-sm text-teal-800 font-medium">
-                                Method used: {item.solution.methodUsed}
-                              </p>
-                            )}
+                            {item.solution.methodUsed &&
+                              (containsUrduText(item.solution.methodUsed) ? (
+                                <p
+                                  dir="rtl"
+                                  className="font-urdu bidi-plaintext text-right text-sm text-teal-800 font-medium"
+                                >
+                                  <MathText text={item.solution.methodUsed} dir="rtl" />
+                                </p>
+                              ) : (
+                                <p className="text-sm text-teal-800 font-medium">
+                                  Method used: {item.solution.methodUsed}
+                                </p>
+                              ))}
 
                             <ol className="divide-y divide-slate-100">
                               {item.solution.steps.map((step, sIdx) => {
                                 const isStepSpeaking =
                                   isVoiceActiveForCard && voiceSession?.stepIndex === sIdx;
-                                const stepTitleIsUrdu =
-                                  isUrduSolution && containsUrduText(step.title);
-                                const stepExpIsUrdu =
-                                  isUrduSolution && containsUrduText(step.explanation);
+                                const stepTitleIsUrdu = containsUrduText(step.title);
+                                const stepExpIsUrdu = containsUrduText(step.explanation);
 
                                 return (
                                   <li
@@ -1879,7 +2059,7 @@ export default function App() {
                                         : ''
                                     }`}
                                   >
-                                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
                                       <div className="flex items-baseline gap-2 min-w-0 flex-1">
                                         <span className="font-mono-nums text-xs font-semibold text-teal-700 shrink-0">
                                           Step {sIdx + 1}
@@ -1901,11 +2081,38 @@ export default function App() {
                                         )}
                                       </div>
 
-                                      {isStepSpeaking && (
-                                        <span className="text-xs font-semibold text-teal-700 whitespace-nowrap shrink-0">
-                                          Speaking
-                                        </span>
-                                      )}
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        {isStepSpeaking && (
+                                          <span className="text-xs font-semibold text-teal-700 whitespace-nowrap">
+                                            Speaking
+                                          </span>
+                                        )}
+                                        {isSpeechSynthesisSupported() && (
+                                          <button
+                                            type="button"
+                                            disabled={isPreparingVoiceForCard}
+                                            onClick={() => {
+                                              if (isStepSpeaking) {
+                                                stopVoiceTeaching();
+                                              } else {
+                                                void handlePlayFromStep(item, sIdx);
+                                              }
+                                            }}
+                                            aria-label={
+                                              isStepSpeaking
+                                                ? `Stop Step ${sIdx + 1}`
+                                                : `Listen to Step ${sIdx + 1}`
+                                            }
+                                            className={`p-1.5 rounded-lg transition-colors cursor-pointer disabled:opacity-50 ${
+                                              isStepSpeaking
+                                                ? 'bg-teal-600 text-white hover:bg-teal-700'
+                                                : 'text-slate-500 hover:text-teal-700 hover:bg-teal-50'
+                                            }`}
+                                          >
+                                            <Volume2 className="w-4 h-4" aria-hidden="true" />
+                                          </button>
+                                        )}
+                                      </div>
                                     </div>
 
                                     {step.explanation &&
@@ -1936,30 +2143,80 @@ export default function App() {
                             </ol>
 
                             <div
-                              dir="ltr"
-                              className={`ltr-isolate rounded-xl bg-teal-50/80 border border-teal-200 p-4 sm:p-5 space-y-1.5 transition-colors ${
+                              dir={
+                                containsUrduText(item.solution.finalAnswer) ? 'rtl' : 'ltr'
+                              }
+                              className={`rounded-xl bg-teal-50/80 border border-teal-200 p-4 sm:p-5 space-y-1.5 transition-colors ${
+                                containsUrduText(item.solution.finalAnswer)
+                                  ? 'bidi-plaintext'
+                                  : 'ltr-isolate'
+                              } ${
                                 isVoiceActiveForCard &&
                                 voiceSession?.stepIndex === item.solution.steps.length
                                   ? 'ring-2 ring-teal-500'
                                   : ''
                               }`}
                             >
-                              <div className="flex items-center justify-between gap-2">
+                              <div dir="ltr" className="flex items-center justify-between gap-2">
                                 <p className="font-display font-semibold text-sm text-teal-800">
                                   Final Answer
                                 </p>
-                                {isVoiceActiveForCard &&
-                                  voiceSession?.stepIndex ===
-                                    item.solution.steps.length && (
-                                    <span className="text-xs font-semibold text-teal-700">
-                                      Speaking
-                                    </span>
+                                <div className="flex items-center gap-1.5">
+                                  {isVoiceActiveForCard &&
+                                    voiceSession?.stepIndex ===
+                                      item.solution.steps.length && (
+                                      <span className="text-xs font-semibold text-teal-700">
+                                        Speaking
+                                      </span>
+                                    )}
+                                  {isSpeechSynthesisSupported() && (
+                                    <button
+                                      type="button"
+                                      disabled={isPreparingVoiceForCard}
+                                      onClick={() => {
+                                        const finalIdx = item.solution!.steps.length;
+                                        if (
+                                          isVoiceActiveForCard &&
+                                          voiceSession?.stepIndex === finalIdx
+                                        ) {
+                                          stopVoiceTeaching();
+                                        } else {
+                                          void handlePlayFromStep(item, finalIdx);
+                                        }
+                                      }}
+                                      aria-label={
+                                        isVoiceActiveForCard &&
+                                        voiceSession?.stepIndex ===
+                                          item.solution.steps.length
+                                          ? 'Stop Final Answer'
+                                          : 'Listen to Final Answer'
+                                      }
+                                      className={`p-1.5 rounded-lg transition-colors cursor-pointer disabled:opacity-50 ${
+                                        isVoiceActiveForCard &&
+                                        voiceSession?.stepIndex ===
+                                          item.solution.steps.length
+                                          ? 'bg-teal-600 text-white hover:bg-teal-700'
+                                          : 'text-teal-700 hover:bg-teal-100'
+                                      }`}
+                                    >
+                                      <Volume2 className="w-4 h-4" aria-hidden="true" />
+                                    </button>
                                   )}
+                                </div>
                               </div>
-                              <MathBlock
-                                working={item.solution.finalAnswer}
-                                className="text-lg sm:text-xl font-semibold text-teal-950"
-                              />
+                              {containsUrduText(item.solution.finalAnswer) ? (
+                                <p
+                                  dir="rtl"
+                                  className="font-urdu bidi-plaintext text-right text-lg sm:text-xl font-semibold text-teal-950"
+                                >
+                                  <MathText text={item.solution.finalAnswer} dir="rtl" />
+                                </p>
+                              ) : (
+                                <MathBlock
+                                  working={item.solution.finalAnswer}
+                                  className="text-lg sm:text-xl font-semibold text-teal-950"
+                                />
+                              )}
                             </div>
                           </div>
                         )}

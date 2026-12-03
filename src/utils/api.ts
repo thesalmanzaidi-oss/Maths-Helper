@@ -1,7 +1,16 @@
+export type ExplanationLanguage = 'en' | 'ur';
+export type VoiceLanguage = 'en' | 'hi';
+
 export interface SolutionStep {
   title: string;
   explanation: string;
   working: string;
+  spokenHindi?: string;
+}
+
+export interface VoiceNarrationCache {
+  steps: string[];
+  finalAnswer: string;
 }
 
 export interface ExtractPageTextResponse {
@@ -18,13 +27,12 @@ export interface AnalyzedQuestion {
 export interface AnalyzePageResponse {
   ok: true;
   isMathsContent: boolean;
+  detectedLanguage: ExplanationLanguage;
   methodSummary: string;
   methodGuide: string;
   examples: string[];
   questions: AnalyzedQuestion[];
 }
-
-export type ExplanationLanguage = 'en' | 'ur';
 
 export interface SolveQuestionResponse {
   ok: true;
@@ -34,6 +42,7 @@ export interface SolveQuestionResponse {
   missingDiagramNote: string;
   steps: SolutionStep[];
   finalAnswer: string;
+  finalAnswerSpokenHindi?: string;
   language: ExplanationLanguage;
 }
 
@@ -72,6 +81,18 @@ const RETRY_DELAYS_MS = [1000, 2000];
 const REQUEST_TIMEOUT_MS = 55000;
 const RETRYABLE_HTTP_STATUSES = new Set([429, 503]);
 const PERMANENT_HTTP_STATUSES = new Set([400, 401, 403, 404, 405, 413, 422, 500]);
+
+const URDU_SCRIPT_REGEX = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
+const ROMAN_URDU_HINT_REGEX =
+  /\b(karo|karein|karen|nikalo|nikalein|nikalen|batao|batayein|bataye|hal|sawal|jawab|kaise|kitna|kitne|kitni|barabar|hisab|jama|taqseem|zarb|nafi|feesad|mein|hain|hoga|hogi|hogaya|samjhao|samjho|likho|kya|kyun|aur|ko|ka|ki|ke)\b/i;
+
+export function detectQuestionLanguage(text: string): ExplanationLanguage {
+  const trimmed = text.trim();
+  if (!trimmed) return 'en';
+  if (URDU_SCRIPT_REGEX.test(trimmed)) return 'ur';
+  if (ROMAN_URDU_HINT_REGEX.test(trimmed)) return 'ur';
+  return 'en';
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -250,7 +271,7 @@ export async function extractPageText(
           },
           {
             text:
-              'Extract the maths text from this image in English. ' +
+              'Extract the maths text from this image in its original language (English, Urdu script, or Roman Urdu). ' +
               'Keep question numbering (e.g., 1, 2, Q1(a)), worked examples, formulas, tables, and diagram labels. ' +
               'Ignore page numbers, headers, footers, ads, and doodles. ' +
               'Use clean plain-text Unicode maths (√, ², ³, ±, ×, ÷, /, ^, π). ' +
@@ -301,6 +322,7 @@ export async function analyzePageContent(
 ): Promise<AnalyzePageResponse> {
   const parsed = await callGemini<{
     isMathsContent?: unknown;
+    detectedLanguage?: unknown;
     methodSummary?: unknown;
     methodGuide?: unknown;
     examples?: unknown;
@@ -312,9 +334,10 @@ export async function analyzePageContent(
       contents:
         `Analyze this maths content concisely:\n\n${combinedText.trim()}\n\n` +
         '1. Set isMathsContent to false if this is NOT school-level maths.\n' +
-        '2. Keep "methodSummary" to 1-2 short sentences (or "" if no worked examples).\n' +
-        '3. Keep "methodGuide" concise (3-4 short lines listing the book step sequence, formulas, and notation, or "" if none).\n' +
-        '4. Put worked examples in "examples" and unsolved exercise questions in "questions" with { number, text }.',
+        '2. Set detectedLanguage to "ur" if the questions are written in Urdu script or Roman Urdu, otherwise "en".\n' +
+        '3. Keep "methodSummary" to 1-2 short sentences (or "" if no worked examples).\n' +
+        '4. Keep "methodGuide" concise (3-4 short lines listing the book step sequence, formulas, and notation, or "" if none).\n' +
+        '5. Put worked examples in "examples" and unsolved exercise questions in "questions" with { number, text } preserving each question\'s original wording.',
       generationConfig: {
         responseMimeType: 'application/json',
         maxOutputTokens: 1500,
@@ -324,6 +347,10 @@ export async function analyzePageContent(
             isMathsContent: {
               type: 'BOOLEAN',
               description: 'True if the content is school-level maths.',
+            },
+            detectedLanguage: {
+              type: 'STRING',
+              description: '"ur" if the questions are in Urdu script or Roman Urdu, otherwise "en".',
             },
             methodSummary: {
               type: 'STRING',
@@ -358,6 +385,7 @@ export async function analyzePageContent(
           },
           required: [
             'isMathsContent',
+            'detectedLanguage',
             'methodSummary',
             'methodGuide',
             'examples',
@@ -374,10 +402,17 @@ export async function analyzePageContent(
     throw new FriendlyRequestError('FAILED');
   }
 
+  const fallbackLang = detectQuestionLanguage(combinedText);
+  const detectedLanguage: ExplanationLanguage =
+    parsed.detectedLanguage === 'ur' || parsed.detectedLanguage === 'en'
+      ? parsed.detectedLanguage
+      : fallbackLang;
+
   if (!parsed.isMathsContent) {
     return {
       ok: true,
       isMathsContent: false,
+      detectedLanguage,
       methodSummary: '',
       methodGuide: '',
       examples: [],
@@ -409,6 +444,7 @@ export async function analyzePageContent(
   return {
     ok: true,
     isMathsContent: true,
+    detectedLanguage,
     methodSummary:
       typeof parsed.methodSummary === 'string' ? parsed.methodSummary.trim() : '',
     methodGuide:
@@ -424,7 +460,6 @@ export async function solveExerciseQuestion(
     questionText: string;
     methodGuide?: string;
     examples?: string[];
-    language?: ExplanationLanguage;
   },
   signal?: AbortSignal,
 ): Promise<SolveQuestionResponse> {
@@ -433,7 +468,6 @@ export async function solveExerciseQuestion(
   const methodGuide = params.methodGuide?.trim() ?? '';
   const examples = (params.examples ?? []).filter((e) => e.trim().length > 0);
   const hasBookMethod = Boolean(methodGuide || examples.length > 0);
-  const language: ExplanationLanguage = params.language === 'ur' ? 'ur' : 'en';
 
   const methodReferenceBlock = hasBookMethod
     ? `BOOK METHOD GUIDE:\n${methodGuide || 'Follow the worked examples closely.'}\n\n` +
@@ -441,48 +475,36 @@ export async function solveExerciseQuestion(
         ? `WORKED EXAMPLES:\n${examples.map((ex, i) => `Example ${i + 1}:\n${ex}`).join('\n\n')}\n\n`
         : '') +
       'STRICT RULE: Follow the exact same method, step sequence, formulas, and notation as the worked examples above.\n\n'
-    : 'Solve using the standard school method. Set methodUsed to "Standard school method".\n\n';
-
-  const urduInstruction =
-    language === 'ur'
-      ? ' When the language is Urdu, write explanations in simple, easy Urdu script, but keep every mathematical term, operation name and formula in English. Do not translate maths terms into Urdu.'
-      : '';
-
-  const urduPromptRules =
-    language === 'ur'
-      ? '- LANGUAGE MODE = URDU:\n' +
-        '  * Write ONLY "title" and "explanation" inside each step in simple, easy Urdu script (NOT Roman Urdu).\n' +
-        '  * Keep ALL mathematical terms, operation names, variables, digits, and formulas in English letters/digits. NEVER translate maths words into Urdu.\n' +
-        '  * Examples of terms that MUST stay in English: "divide" (not "تقسیم"), "multiply" (not "ضرب"), "add", "subtract", "plus", "minus", "equals", "fraction", "numerator", "denominator", "LCM", "HCF", "percentage", "ratio", "equation", "variable", "simplify", "square root", "power", "area", "perimeter", "angle", "average", "mean", "median", "mode", "formula", "answer".\n' +
-        '  * Example style: "اب ہم 12 کو 4 سے divide کریں گے، تو answer 3 آئے گا۔"\n' +
-        '  * Keep numbers, variables, and equations in normal English digits and symbols (12, x, 3/4 + 1/2).\n' +
-        '  * Keep "methodUsed", "working", and "finalAnswer" in English / clean plain-text Unicode maths.\n'
-      : '';
+    : 'Solve using the standard school method.\n\n';
 
   const parsed = await callGemini<{
     isMathsProblem?: unknown;
+    detectedLanguage?: unknown;
     number?: unknown;
     methodUsed?: unknown;
     missingDiagramNote?: unknown;
     steps?: unknown;
     finalAnswer?: unknown;
+    finalAnswerSpokenHindi?: unknown;
   }>(
     {
       systemInstruction:
-        'You are a friendly maths tutor. Solve only maths problems with concise, clear steps. Return strictly the requested JSON.' +
-        urduInstruction,
+        'You are a friendly maths tutor. Automatically match the written solution language to the question language (English question -> full solution in English; Urdu script or Roman Urdu question -> full solution in simple Urdu script while keeping every mathematical term, operation name, digit, variable and formula in English). Never translate maths terms into Urdu. Return strictly the requested JSON.',
       contents:
         `${methodReferenceBlock}` +
         `QUESTION (${questionNumber}): ${questionText}\n\n` +
-        'Rules:\n' +
-        urduPromptRules +
-        '- Keep steps concise: maximum 6 steps, with 1 to 2 short sentences per explanation.\n' +
-        '- If not a maths problem, set isMathsProblem to false.\n' +
-        '- If a required diagram is missing from text, explain politely what is missing in missingDiagramNote instead of guessing.\n' +
-        '- Write "working" and "finalAnswer" in clean plain-text Unicode maths (√, ², ³, ±, ×, ÷, /, ^, π) with NO LaTeX backslashes or $ signs.',
+        'Language & Output Rules:\n' +
+        '1. Detect the question language automatically:\n' +
+        '   - If the question is in English: set detectedLanguage to "en". Write the entire solution (methodUsed, steps[].title, steps[].explanation, finalAnswer) in English. Leave spokenHindi and finalAnswerSpokenHindi as "".\n' +
+        '   - If the question is in Urdu script OR Roman Urdu: set detectedLanguage to "ur". Write methodUsed, steps[].title, steps[].explanation, and any prose in finalAnswer in simple, easy Urdu script (NOT Roman Urdu). Keep ALL mathematical terms in English letters (for example: divide, multiply, add, subtract, plus, minus, equals, fraction, numerator, denominator, LCM, HCF, percentage, ratio, equation, variable, simplify, square root, power, area, perimeter, angle, average, mean, median, mode, formula, answer). Example: "اب ہم 12 کو 4 سے divide کریں گے، تو answer 3 آئے گا۔". Numbers, variables, and equations stay in normal English digits and symbols (12, x, 3/4 + 1/2).\n' +
+        '   - ALSO when detectedLanguage is "ur", fill steps[].spokenHindi and finalAnswerSpokenHindi: write the same explanation in simple spoken Hindi using Devanagari script, with maths terms written in Devanagari phonetics (e.g., डिवाइड, मल्टिप्लाई, फ्रैक्शन, इक्वेशन, आंसर) and numbers as digits (12, 3, 4).\n' +
+        '2. Keep steps concise: maximum 6 steps, with 1 to 2 short sentences per explanation.\n' +
+        '3. If not a maths problem, set isMathsProblem to false.\n' +
+        '4. If a required diagram is missing from text, explain politely what is missing in missingDiagramNote instead of guessing.\n' +
+        '5. Write "working" and "finalAnswer" in clean plain-text Unicode maths (√, ², ³, ±, ×, ÷, /, ^, π) with NO LaTeX backslashes or $ signs.',
       generationConfig: {
         responseMimeType: 'application/json',
-        maxOutputTokens: 1500,
+        maxOutputTokens: 1800,
         responseSchema: {
           type: 'OBJECT',
           properties: {
@@ -490,13 +512,17 @@ export async function solveExerciseQuestion(
               type: 'BOOLEAN',
               description: 'True only if the question is a school-level maths problem.',
             },
+            detectedLanguage: {
+              type: 'STRING',
+              description: '"ur" if the question is in Urdu script or Roman Urdu, otherwise "en".',
+            },
             number: {
               type: 'STRING',
               description: 'The question number or label.',
             },
             methodUsed: {
               type: 'STRING',
-              description: 'Short label naming which example or rule this solution follows.',
+              description: 'Short label naming the method in the detected language.',
             },
             missingDiagramNote: {
               type: 'STRING',
@@ -511,8 +537,13 @@ export async function solveExerciseQuestion(
                   title: { type: 'STRING' },
                   explanation: { type: 'STRING' },
                   working: { type: 'STRING' },
+                  spokenHindi: {
+                    type: 'STRING',
+                    description:
+                      'For "ur" questions only: concise Devanagari spoken Hindi version of this step with maths terms in Devanagari phonetics and numbers as digits; otherwise "".',
+                  },
                 },
-                required: ['title', 'explanation', 'working'],
+                required: ['title', 'explanation', 'working', 'spokenHindi'],
               },
             },
             finalAnswer: {
@@ -520,14 +551,21 @@ export async function solveExerciseQuestion(
               description:
                 'Clear final answer in clean plain-text Unicode maths with units if applicable.',
             },
+            finalAnswerSpokenHindi: {
+              type: 'STRING',
+              description:
+                'For "ur" questions only: short Devanagari spoken Hindi sentence stating the final answer; otherwise "".',
+            },
           },
           required: [
             'isMathsProblem',
+            'detectedLanguage',
             'number',
             'methodUsed',
             'missingDiagramNote',
             'steps',
             'finalAnswer',
+            'finalAnswerSpokenHindi',
           ],
         },
       },
@@ -539,6 +577,12 @@ export async function solveExerciseQuestion(
     console.error('[Maths Helper] Unexpected solve-question schema shape:', parsed);
     throw new FriendlyRequestError('FAILED');
   }
+
+  const fallbackLanguage = detectQuestionLanguage(questionText);
+  const language: ExplanationLanguage =
+    parsed.detectedLanguage === 'ur' || parsed.detectedLanguage === 'en'
+      ? parsed.detectedLanguage
+      : fallbackLanguage;
 
   if (!parsed.isMathsProblem) {
     return {
@@ -587,7 +631,12 @@ export async function solveExerciseQuestion(
       title?: unknown;
       explanation?: unknown;
       working?: unknown;
+      spokenHindi?: unknown;
     };
+    const spokenHindi =
+      typeof step.spokenHindi === 'string' && step.spokenHindi.trim()
+        ? step.spokenHindi.trim()
+        : undefined;
     return {
       title:
         typeof step.title === 'string' && step.title.trim()
@@ -595,6 +644,7 @@ export async function solveExerciseQuestion(
           : `Step ${index + 1}`,
       explanation: typeof step.explanation === 'string' ? step.explanation.trim() : '',
       working: typeof step.working === 'string' ? step.working.trim() : '',
+      spokenHindi,
     };
   });
 
@@ -605,6 +655,12 @@ export async function solveExerciseQuestion(
     console.error('[Maths Helper] Missing finalAnswer in solve-question response:', parsed);
     throw new FriendlyRequestError('FAILED');
   }
+
+  const finalAnswerSpokenHindi =
+    typeof parsed.finalAnswerSpokenHindi === 'string' &&
+    parsed.finalAnswerSpokenHindi.trim()
+      ? parsed.finalAnswerSpokenHindi.trim()
+      : undefined;
 
   return {
     ok: true,
@@ -622,6 +678,82 @@ export async function solveExerciseQuestion(
     missingDiagramNote: '',
     steps,
     finalAnswer,
+    finalAnswerSpokenHindi,
     language,
   };
+}
+
+export async function generateVoiceNarration(
+  solution: SolveQuestionResponse,
+  targetVoiceLanguage: VoiceLanguage,
+  signal?: AbortSignal,
+): Promise<VoiceNarrationCache> {
+  const stepsSummary = solution.steps
+    .map(
+      (s, i) =>
+        `Step ${i + 1}: title="${s.title}", explanation="${s.explanation}", working="${s.working}"`,
+    )
+    .join('\n');
+
+  const isHindiTarget = targetVoiceLanguage === 'hi';
+
+  const prompt = isHindiTarget
+    ? `Convert these maths solution steps into short, natural spoken Hindi in Devanagari script.\n` +
+      `Rules:\n` +
+      `- Write strictly in Devanagari Hindi (do not use Urdu or Latin letters for words).\n` +
+      `- Write maths terms in Devanagari phonetics (for example: डिवाइड, मल्टिप्लाई, फ्रैक्शन, इक्वेशन, स्टेप, आंसर).\n` +
+      `- Keep numbers as digits (12, 3, 4).\n` +
+      `- Convert each step into 1-2 short spoken sentences matching the order of steps.\n` +
+      `- Also write a short spoken finalAnswer sentence.\n\n` +
+      `STEPS:\n${stepsSummary}\n\nFINAL ANSWER: ${solution.finalAnswer}`
+    : `Convert these maths solution steps into short, clear spoken English narration.\n` +
+      `Rules:\n` +
+      `- Keep each step to 1-2 short natural sentences suitable for reading aloud.\n` +
+      `- Keep numbers and maths terms natural for English speech.\n` +
+      `- Also write a short spoken finalAnswer sentence.\n\n` +
+      `STEPS:\n${stepsSummary}\n\nFINAL ANSWER: ${solution.finalAnswer}`;
+
+  const parsed = await callGemini<{
+    steps?: unknown;
+    finalAnswer?: unknown;
+  }>(
+    {
+      systemInstruction:
+        'You convert maths solutions into brief, clear spoken narration. Return strictly the requested JSON.',
+      contents: prompt,
+      generationConfig: {
+        responseMimeType: 'application/json',
+        maxOutputTokens: 1500,
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            steps: {
+              type: 'ARRAY',
+              items: { type: 'STRING' },
+              description: 'Spoken narration string for each step in order.',
+            },
+            finalAnswer: {
+              type: 'STRING',
+              description: 'Short spoken narration for the final answer.',
+            },
+          },
+          required: ['steps', 'finalAnswer'],
+        },
+      },
+    },
+    signal,
+  );
+
+  const steps = Array.isArray(parsed.steps)
+    ? parsed.steps.map((s) => (typeof s === 'string' ? s.trim() : ''))
+    : [];
+
+  const finalAnswer =
+    typeof parsed.finalAnswer === 'string' ? parsed.finalAnswer.trim() : '';
+
+  if (steps.length !== solution.steps.length || !finalAnswer) {
+    throw new Error('Incomplete voice narration output');
+  }
+
+  return { steps, finalAnswer };
 }
