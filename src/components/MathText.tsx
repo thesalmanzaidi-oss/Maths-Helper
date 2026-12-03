@@ -74,9 +74,11 @@ function isLongProseLine(line: string): boolean {
 export function MathText({
   text,
   className = '',
+  dir,
 }: {
   text: string;
   className?: string;
+  dir?: 'ltr' | 'rtl' | 'auto';
 }) {
   if (!text) {
     return null;
@@ -85,7 +87,7 @@ export function MathText({
   const segments = parseMathSegments(text);
 
   return (
-    <span className={className}>
+    <span dir={dir} className={`${dir ? 'bidi-plaintext ' : ''}${className}`.trim()}>
       {segments.map((segment, idx) => {
         if (segment.type === 'text') {
           return <span key={idx}>{segment.content}</span>;
@@ -96,7 +98,7 @@ export function MathText({
 
         if (!html) {
           return (
-            <span key={idx} className="font-mono-nums">
+            <span key={idx} dir="ltr" className="ltr-isolate font-mono-nums">
               {segment.content}
             </span>
           );
@@ -105,7 +107,12 @@ export function MathText({
         return (
           <span
             key={idx}
-            className={isDisplay ? 'block my-2 overflow-x-auto' : 'inline-block align-middle mx-0.5'}
+            dir="ltr"
+            className={
+              isDisplay
+                ? 'ltr-isolate block my-2 overflow-x-auto'
+                : 'ltr-isolate inline-block align-middle mx-0.5'
+            }
             dangerouslySetInnerHTML={{ __html: html }}
           />
         );
@@ -131,12 +138,12 @@ export function MathBlock({
   }
 
   return (
-    <div className={`space-y-2 ${className}`}>
+    <div dir="ltr" className={`ltr-isolate space-y-2 ${className}`}>
       {lines.map((line, idx) => {
         if (isLongProseLine(line)) {
           return (
-            <p key={idx} className="text-base sm:text-lg text-slate-900 leading-relaxed">
-              <MathText text={line} />
+            <p key={idx} dir="ltr" className="text-base sm:text-lg text-slate-900 leading-relaxed">
+              <MathText text={line} dir="ltr" />
             </p>
           );
         }
@@ -146,7 +153,7 @@ export function MathBlock({
 
         if (!html) {
           return (
-            <div key={idx} className="font-mono-nums text-slate-900 text-base py-0.5">
+            <div key={idx} dir="ltr" className="font-mono-nums text-slate-900 text-base py-0.5">
               {line}
             </div>
           );
@@ -155,6 +162,7 @@ export function MathBlock({
         return (
           <div
             key={idx}
+            dir="ltr"
             className="overflow-x-auto text-slate-900"
             dangerouslySetInnerHTML={{ __html: html }}
           />

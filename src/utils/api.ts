@@ -24,6 +24,8 @@ export interface AnalyzePageResponse {
   questions: AnalyzedQuestion[];
 }
 
+export type ExplanationLanguage = 'en' | 'ur';
+
 export interface SolveQuestionResponse {
   ok: true;
   isMathsProblem: boolean;
@@ -32,6 +34,7 @@ export interface SolveQuestionResponse {
   missingDiagramNote: string;
   steps: SolutionStep[];
   finalAnswer: string;
+  language: ExplanationLanguage;
 }
 
 export class FriendlyRequestError extends Error {
@@ -421,6 +424,7 @@ export async function solveExerciseQuestion(
     questionText: string;
     methodGuide?: string;
     examples?: string[];
+    language?: ExplanationLanguage;
   },
   signal?: AbortSignal,
 ): Promise<SolveQuestionResponse> {
@@ -429,6 +433,7 @@ export async function solveExerciseQuestion(
   const methodGuide = params.methodGuide?.trim() ?? '';
   const examples = (params.examples ?? []).filter((e) => e.trim().length > 0);
   const hasBookMethod = Boolean(methodGuide || examples.length > 0);
+  const language: ExplanationLanguage = params.language === 'ur' ? 'ur' : 'en';
 
   const methodReferenceBlock = hasBookMethod
     ? `BOOK METHOD GUIDE:\n${methodGuide || 'Follow the worked examples closely.'}\n\n` +
@@ -437,6 +442,22 @@ export async function solveExerciseQuestion(
         : '') +
       'STRICT RULE: Follow the exact same method, step sequence, formulas, and notation as the worked examples above.\n\n'
     : 'Solve using the standard school method. Set methodUsed to "Standard school method".\n\n';
+
+  const urduInstruction =
+    language === 'ur'
+      ? ' When the language is Urdu, write explanations in simple, easy Urdu script, but keep every mathematical term, operation name and formula in English. Do not translate maths terms into Urdu.'
+      : '';
+
+  const urduPromptRules =
+    language === 'ur'
+      ? '- LANGUAGE MODE = URDU:\n' +
+        '  * Write ONLY "title" and "explanation" inside each step in simple, easy Urdu script (NOT Roman Urdu).\n' +
+        '  * Keep ALL mathematical terms, operation names, variables, digits, and formulas in English letters/digits. NEVER translate maths words into Urdu.\n' +
+        '  * Examples of terms that MUST stay in English: "divide" (not "تقسیم"), "multiply" (not "ضرب"), "add", "subtract", "plus", "minus", "equals", "fraction", "numerator", "denominator", "LCM", "HCF", "percentage", "ratio", "equation", "variable", "simplify", "square root", "power", "area", "perimeter", "angle", "average", "mean", "median", "mode", "formula", "answer".\n' +
+        '  * Example style: "اب ہم 12 کو 4 سے divide کریں گے، تو answer 3 آئے گا۔"\n' +
+        '  * Keep numbers, variables, and equations in normal English digits and symbols (12, x, 3/4 + 1/2).\n' +
+        '  * Keep "methodUsed", "working", and "finalAnswer" in English / clean plain-text Unicode maths.\n'
+      : '';
 
   const parsed = await callGemini<{
     isMathsProblem?: unknown;
@@ -448,11 +469,13 @@ export async function solveExerciseQuestion(
   }>(
     {
       systemInstruction:
-        'You are a friendly maths tutor. Solve only maths problems with concise, clear steps. Return strictly the requested JSON.',
+        'You are a friendly maths tutor. Solve only maths problems with concise, clear steps. Return strictly the requested JSON.' +
+        urduInstruction,
       contents:
         `${methodReferenceBlock}` +
         `QUESTION (${questionNumber}): ${questionText}\n\n` +
         'Rules:\n' +
+        urduPromptRules +
         '- Keep steps concise: maximum 6 steps, with 1 to 2 short sentences per explanation.\n' +
         '- If not a maths problem, set isMathsProblem to false.\n' +
         '- If a required diagram is missing from text, explain politely what is missing in missingDiagramNote instead of guessing.\n' +
@@ -526,6 +549,7 @@ export async function solveExerciseQuestion(
       missingDiagramNote: '',
       steps: [],
       finalAnswer: '',
+      language,
     };
   }
 
@@ -549,6 +573,7 @@ export async function solveExerciseQuestion(
       missingDiagramNote,
       steps: [],
       finalAnswer: '',
+      language,
     };
   }
 
@@ -597,5 +622,6 @@ export async function solveExerciseQuestion(
     missingDiagramNote: '',
     steps,
     finalAnswer,
+    language,
   };
 }

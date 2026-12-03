@@ -46,18 +46,15 @@ function sleep(ms: number): Promise<void> {
 }
 
 function getApiKey(): string | null {
-  const candidates = [
-    process.env.GEMINI_API_KEY,
-    process.env.GOOGLE_API_KEY,
-    process.env.API_KEY,
-  ];
-  for (const candidate of candidates) {
-    const trimmed = candidate?.trim();
-    if (trimmed && trimmed !== 'MY_GEMINI_API_KEY' && trimmed !== 'your_key_here') {
-      return trimmed;
-    }
+  const raw = process.env.GEMINI_API_KEY?.trim();
+  if (!raw) {
+    return null;
   }
-  return null;
+  const unquoted = raw.replace(/^['"]|['"]$/g, '').trim();
+  if (!unquoted || unquoted === 'your_key_here') {
+    return null;
+  }
+  return unquoted;
 }
 
 function getModelList(requestedModel?: unknown): string[] {

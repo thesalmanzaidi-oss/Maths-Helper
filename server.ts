@@ -47,7 +47,10 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Maths Helper server running on port ${PORT}`);
+    const geminiKey = process.env.GEMINI_API_KEY?.trim() ?? '';
+    console.log(
+      `[Maths Helper] Server running on port ${PORT} | GEMINI_API_KEY exists: ${Boolean(geminiKey)} (length: ${geminiKey.length})`,
+    );
   });
 }
 

@@ -9,10 +9,16 @@ import {
   FileDown,
   ImagePlus,
   Loader2,
+  Pause,
+  Play,
   Plus,
   RotateCcw,
+  SkipBack,
+  SkipForward,
   Sparkles,
+  Square,
   Trash2,
+  Volume2,
   WifiOff,
 } from 'lucide-react';
 import { ImageCropModal } from './components/ImageCropModal';
@@ -22,9 +28,19 @@ import {
   extractPageText,
   FriendlyRequestError,
   solveExerciseQuestion,
+  type ExplanationLanguage,
   type SolveQuestionResponse,
 } from './utils/api';
 import { blobToBase64 } from './utils/cropUtils';
+import {
+  buildSolutionSpeechSegments,
+  containsUrduText,
+  findEnglishVoice,
+  findUrduVoice,
+  isSpeechSynthesisSupported,
+  splitIntoSpeechRuns,
+  type VoiceSegmentItem,
+} from './utils/voiceTeaching';
 import { downloadSolutionsAsWord, type ExportQuestionItem } from './utils/wordExport';
 
 const MAX_IMAGES = 3;
@@ -88,6 +104,64 @@ interface FriendlyErrorState {
   message: string;
   isOffline: boolean;
   action: 'extract_and_analyze' | 'solve_single';
+}
+
+interface VoiceSessionState {
+  questionId: string;
+  questionNumber: string;
+  segmentIndex: number;
+  stepIndex: number;
+  segments: VoiceSegmentItem[];
+  language: ExplanationLanguage;
+  status: 'playing' | 'paused';
+  fallbackNotice: boolean;
+}
+
+const VOICE_SPEED_OPTIONS = [0.75, 1, 1.25, 1.5];
+
+function LanguageToggle({
+  value,
+  onChange,
+  disabled = false,
+}: {
+  value: ExplanationLanguage;
+  onChange: (lang: ExplanationLanguage) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label="Explanation language"
+      className="inline-flex items-center p-1 rounded-xl bg-slate-100 border border-slate-200/80 shrink-0"
+    >
+      <button
+        type="button"
+        disabled={disabled}
+        aria-pressed={value === 'en'}
+        onClick={() => onChange('en')}
+        className={`px-3 py-1.5 min-h-[34px] text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+          value === 'en'
+            ? 'bg-white text-slate-900 shadow-xs'
+            : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        English
+      </button>
+      <button
+        type="button"
+        disabled={disabled}
+        aria-pressed={value === 'ur'}
+        onClick={() => onChange('ur')}
+        className={`px-3 py-1.5 min-h-[34px] text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+          value === 'ur'
+            ? 'bg-white text-teal-800 shadow-xs'
+            : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        اردو
+      </button>
+    </div>
+  );
 }
 
 function formatFileSize(bytes: number): string {
@@ -155,6 +229,7 @@ function formatAllSolutionsForCopy(
 
 export default function App() {
   const [stage, setStage] = useState<AppStage>('upload');
+  const [language, setLanguage] = useState<ExplanationLanguage>('en');
 
   // Stage 1 state
   const [typedProblem, setTypedProblem] = useState('');
@@ -172,7 +247,7 @@ export default function App() {
   const [reviewQuestions, setReviewQuestions] = useState<ReviewQuestionItem[]>([]);
   const [cameFromDirectText, setCameFromDirectText] = useState(false);
 
-  // Stage 3 state (Solutions)
+  // Stage 3 state (Solutions & Voice Teaching)
   const [solveStates, setSolveStates] = useState<QuestionSolveState[]>([]);
   const [solvingProgress, setSolvingProgress] = useState<{
     current: number;
@@ -181,21 +256,207 @@ export default function App() {
   const [copiedAll, setCopiedAll] = useState(false);
   const [downloadingWord, setDownloadingWord] = useState(false);
   const [wordError, setWordError] = useState<string | null>(null);
+  const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [voiceSession, setVoiceSession] = useState<VoiceSessionState | null>(null);
+  const [speechRate, setSpeechRate] = useState<number>(1);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const previewUrlsRef = useRef<string[]>([]);
+  const voiceTokenRef = useRef<number>(0);
 
   useEffect(() => {
     previewUrlsRef.current = uploadedImages.map((img) => img.previewUrl);
   }, [uploadedImages]);
 
   useEffect(() => {
+    if (!isSpeechSynthesisSupported()) return;
+
+    const loadVoices = () => {
+      const list = window.speechSynthesis.getVoices();
+      if (list.length > 0) {
+        setAvailableVoices(list);
+      }
+    };
+
+    loadVoices();
+    window.speechSynthesis.addEventListener('voiceschanged', loadVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener('voiceschanged', loadVoices);
+    };
+  }, []);
+
+  useEffect(() => {
     return () => {
       previewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
       abortControllerRef.current?.abort();
+      voiceTokenRef.current += 1;
+      if (isSpeechSynthesisSupported()) {
+        window.speechSynthesis.cancel();
+      }
     };
   }, []);
+
+  const stopVoiceTeaching = () => {
+    voiceTokenRef.current += 1;
+    if (isSpeechSynthesisSupported()) {
+      window.speechSynthesis.cancel();
+    }
+    setVoiceSession(null);
+  };
+
+  const speakVoiceSegment = (
+    questionId: string,
+    questionNumber: string,
+    segments: VoiceSegmentItem[],
+    segmentIndex: number,
+    solutionLanguage: ExplanationLanguage,
+    rateToUse: number,
+  ) => {
+    if (!isSpeechSynthesisSupported() || segmentIndex < 0 || segmentIndex >= segments.length) {
+      stopVoiceTeaching();
+      return;
+    }
+
+    voiceTokenRef.current += 1;
+    const token = voiceTokenRef.current;
+    window.speechSynthesis.cancel();
+
+    const freshVoices = window.speechSynthesis.getVoices();
+    const voicesPool = freshVoices.length > 0 ? freshVoices : availableVoices;
+    const urduVoice = findUrduVoice(voicesPool);
+    const englishVoice = findEnglishVoice(voicesPool);
+
+    const segment = segments[segmentIndex];
+    const segmentHasUrdu = containsUrduText(segment.text);
+    const showFallbackNote = solutionLanguage === 'ur' && segmentHasUrdu && !urduVoice;
+
+    setVoiceSession({
+      questionId,
+      questionNumber,
+      segmentIndex,
+      stepIndex: segment.stepIndex,
+      segments,
+      language: solutionLanguage,
+      status: 'playing',
+      fallbackNotice: showFallbackNote,
+    });
+
+    const runs = splitIntoSpeechRuns(
+      segment.text,
+      solutionLanguage,
+      urduVoice,
+      englishVoice,
+    );
+
+    if (runs.length === 0) {
+      if (segmentIndex + 1 < segments.length) {
+        speakVoiceSegment(
+          questionId,
+          questionNumber,
+          segments,
+          segmentIndex + 1,
+          solutionLanguage,
+          rateToUse,
+        );
+      } else {
+        setVoiceSession(null);
+      }
+      return;
+    }
+
+    runs.forEach((run, runIdx) => {
+      const utterance = new SpeechSynthesisUtterance(run.text);
+      if (run.voice) {
+        utterance.voice = run.voice;
+      }
+      utterance.lang = run.lang;
+      utterance.rate = rateToUse;
+
+      if (runIdx === runs.length - 1) {
+        utterance.onend = () => {
+          if (voiceTokenRef.current !== token) return;
+          if (segmentIndex + 1 < segments.length) {
+            speakVoiceSegment(
+              questionId,
+              questionNumber,
+              segments,
+              segmentIndex + 1,
+              solutionLanguage,
+              rateToUse,
+            );
+          } else {
+            setVoiceSession(null);
+          }
+        };
+      }
+
+      utterance.onerror = () => {
+        if (voiceTokenRef.current !== token) return;
+        setVoiceSession(null);
+      };
+
+      window.speechSynthesis.speak(utterance);
+    });
+  };
+
+  const handleStartVoiceTeaching = (
+    questionId: string,
+    questionNumber: string,
+    solution: SolveQuestionResponse,
+  ) => {
+    if (!isSpeechSynthesisSupported()) return;
+    const segments = buildSolutionSpeechSegments(solution);
+    if (segments.length === 0) return;
+
+    const solutionLang: ExplanationLanguage =
+      solution.language === 'ur' ||
+      solution.steps.some((s) => containsUrduText(s.title) || containsUrduText(s.explanation))
+        ? 'ur'
+        : 'en';
+
+    speakVoiceSegment(questionId, questionNumber, segments, 0, solutionLang, speechRate);
+  };
+
+  const handlePauseVoiceTeaching = () => {
+    if (!isSpeechSynthesisSupported() || !voiceSession) return;
+    window.speechSynthesis.pause();
+    setVoiceSession((prev) => (prev ? { ...prev, status: 'paused' } : null));
+  };
+
+  const handleResumeVoiceTeaching = () => {
+    if (!isSpeechSynthesisSupported() || !voiceSession) return;
+    window.speechSynthesis.resume();
+    setVoiceSession((prev) => (prev ? { ...prev, status: 'playing' } : null));
+  };
+
+  const handleStepVoiceTeaching = (delta: -1 | 1) => {
+    if (!voiceSession) return;
+    const targetIndex = voiceSession.segmentIndex + delta;
+    if (targetIndex < 0 || targetIndex >= voiceSession.segments.length) return;
+    speakVoiceSegment(
+      voiceSession.questionId,
+      voiceSession.questionNumber,
+      voiceSession.segments,
+      targetIndex,
+      voiceSession.language,
+      speechRate,
+    );
+  };
+
+  const handleChangeSpeechRate = (newRate: number) => {
+    setSpeechRate(newRate);
+    if (voiceSession) {
+      speakVoiceSegment(
+        voiceSession.questionId,
+        voiceSession.questionNumber,
+        voiceSession.segments,
+        voiceSession.segmentIndex,
+        voiceSession.language,
+        newRate,
+      );
+    }
+  };
 
   const discardAllImagesFromMemory = () => {
     setUploadedImages((prev) => {
@@ -354,7 +615,9 @@ export default function App() {
     questionsToSolve: ReviewQuestionItem[],
     guide: string,
     examples: string[],
+    targetLanguage: ExplanationLanguage = language,
   ) => {
+    stopVoiceTeaching();
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -397,6 +660,7 @@ export default function App() {
               questionText: q.text,
               methodGuide: guide,
               examples,
+              language: targetLanguage,
             },
             controller.signal,
           );
@@ -454,9 +718,16 @@ export default function App() {
     }
   };
 
-  const handleRetrySingleQuestion = async (qId: string) => {
+  const handleRetrySingleQuestion = async (
+    qId: string,
+    targetLanguage: ExplanationLanguage = language,
+  ) => {
     const target = solveStates.find((s) => s.id === qId);
     if (!target || target.status === 'solving') return;
+
+    if (voiceSession?.questionId === qId) {
+      stopVoiceTeaching();
+    }
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -476,6 +747,7 @@ export default function App() {
           questionText: target.questionText,
           methodGuide,
           examples: workedExamples,
+          language: targetLanguage,
         },
         controller.signal,
       );
@@ -507,6 +779,17 @@ export default function App() {
         ),
       );
     }
+  };
+
+  const handleResolveAllInLanguage = async (targetLanguage: ExplanationLanguage) => {
+    if (solvingProgress || solveStates.length === 0) return;
+    const itemsToSolve: ReviewQuestionItem[] = solveStates.map((s) => ({
+      id: s.id,
+      number: s.number,
+      text: s.questionText,
+      selected: true,
+    }));
+    await startSolvingQuestions(itemsToSolve, methodGuide, workedExamples, targetLanguage);
   };
 
   const handlePrimaryStage1Action = async () => {
@@ -631,6 +914,7 @@ export default function App() {
   };
 
   const handleClearAll = () => {
+    stopVoiceTeaching();
     abortControllerRef.current?.abort();
     discardAllImagesFromMemory();
     setTypedProblem('');
@@ -953,37 +1237,50 @@ export default function App() {
                 </div>
               )}
 
-              {/* Primary Action Row */}
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 pt-1">
-                <button
-                  type="button"
-                  disabled={isBusyStage1}
-                  onClick={handlePrimaryStage1Action}
-                  className="flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 hover:bg-teal-700 active:bg-teal-800 text-white font-display font-semibold text-base px-6 py-3 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed"
-                >
-                  {isBusyStage1 ? (
-                    <>
-                      <Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" />
-                      <span>{extractStatusText}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-5 h-5" aria-hidden="true" />
-                      <span>
-                        {uploadedImages.length > 0 ? 'Extract & Review' : 'Solve'}
-                      </span>
-                    </>
-                  )}
-                </button>
+              {/* Explanation Language + Primary Action Row */}
+              <div className="space-y-3 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-medium text-slate-600">
+                    Explanation language
+                  </span>
+                  <LanguageToggle
+                    value={language}
+                    onChange={setLanguage}
+                    disabled={isBusyStage1}
+                  />
+                </div>
 
-                <button
-                  type="button"
-                  onClick={handleClearAll}
-                  className="min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium text-base px-5 py-3 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <RotateCcw className="w-4 h-4" aria-hidden="true" />
-                  <span>Clear</span>
-                </button>
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={isBusyStage1}
+                    onClick={handlePrimaryStage1Action}
+                    className="flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 hover:bg-teal-700 active:bg-teal-800 text-white font-display font-semibold text-base px-6 py-3 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed"
+                  >
+                    {isBusyStage1 ? (
+                      <>
+                        <Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" />
+                        <span>{extractStatusText}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-5 h-5" aria-hidden="true" />
+                        <span>
+                          {uploadedImages.length > 0 ? 'Extract & Review' : 'Solve'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleClearAll}
+                    className="min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium text-base px-5 py-3 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                    <span>Clear</span>
+                  </button>
+                </div>
               </div>
             </section>
 
@@ -1191,18 +1488,27 @@ export default function App() {
                 </div>
               )}
 
-              <button
-                type="button"
-                disabled={selectedReviewCount === 0 || tooManySelected}
-                onClick={handleSolveSelectedFromReview}
-                className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-display font-semibold text-base px-6 py-3 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <Sparkles className="w-5 h-5" aria-hidden="true" />
-                <span>
-                  Solve {selectedReviewCount}{' '}
-                  {selectedReviewCount === 1 ? 'Question' : 'Questions'}
-                </span>
-              </button>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                <div className="flex items-center justify-between sm:justify-start gap-2.5">
+                  <span className="text-sm font-medium text-slate-600 sm:hidden">
+                    Explanation language
+                  </span>
+                  <LanguageToggle value={language} onChange={setLanguage} />
+                </div>
+
+                <button
+                  type="button"
+                  disabled={selectedReviewCount === 0 || tooManySelected}
+                  onClick={handleSolveSelectedFromReview}
+                  className="flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-display font-semibold text-base px-6 py-3 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Sparkles className="w-5 h-5" aria-hidden="true" />
+                  <span>
+                    Solve {selectedReviewCount}{' '}
+                    {selectedReviewCount === 1 ? 'Question' : 'Questions'}
+                  </span>
+                </button>
+              </div>
             </div>
           </section>
         )}
@@ -1230,12 +1536,40 @@ export default function App() {
                 )}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <LanguageToggle
+                  value={language}
+                  onChange={setLanguage}
+                  disabled={Boolean(solvingProgress)}
+                />
+
+                {!solvingProgress &&
+                  solveStates.some(
+                    (s) =>
+                      s.status === 'done' &&
+                      s.solution?.isMathsProblem &&
+                      s.solution.language !== language,
+                  ) && (
+                    <button
+                      type="button"
+                      onClick={() => handleResolveAllInLanguage(language)}
+                      className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                      <span>
+                        Re-solve in {language === 'ur' ? 'Urdu' : 'English'}
+                      </span>
+                    </button>
+                  )}
+
                 {!cameFromDirectText && reviewQuestions.length > 0 && (
                   <button
                     type="button"
                     disabled={Boolean(solvingProgress)}
-                    onClick={() => setStage('review')}
+                    onClick={() => {
+                      stopVoiceTeaching();
+                      setStage('review');
+                    }}
                     className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                   >
                     <ArrowLeft className="w-4 h-4" aria-hidden="true" />
@@ -1253,136 +1587,387 @@ export default function App() {
               </div>
             </div>
 
-            {/* Each Question Solution Card */}
-            <div className="space-y-5">
-              {solveStates.map((item) => (
-                <article
-                  key={item.id}
-                  className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-5"
-                >
-                  {/* Question Header */}
-                  <div className="pb-3 border-b border-slate-100 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono-nums text-xs font-semibold text-teal-700">
-                        Question {item.number}
-                      </span>
-                      {item.status === 'solving' && (
-                        <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-600" aria-hidden="true" />
-                          <span>Preparing your solution...</span>
-                        </span>
-                      )}
-                      {item.status === 'pending' && (
-                        <span className="text-xs text-slate-400">Waiting...</span>
-                      )}
-                    </div>
-                    <p className="text-base sm:text-lg font-medium text-slate-900 leading-relaxed">
-                      <MathText text={item.questionText} />
-                    </p>
+            {/* Active Voice Teaching Bar */}
+            {voiceSession && (
+              <div
+                aria-label="Voice teaching controls"
+                className="bg-white border border-teal-200 rounded-2xl p-4 shadow-xs space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Volume2 className="w-4 h-4 text-teal-700 shrink-0" aria-hidden="true" />
+                    <span className="text-sm font-semibold text-slate-900 whitespace-nowrap">
+                      Voice Teaching
+                    </span>
+                    <span className="text-slate-300" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-sm text-teal-800 font-medium truncate">
+                      Question {voiceSession.questionNumber} ·{' '}
+                      {voiceSession.segments[voiceSession.segmentIndex]?.label}
+                    </span>
                   </div>
 
-                  {/* Error on this question only */}
-                  {item.status === 'error' && (
-                    <div
-                      role="alert"
-                      className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-xl bg-red-50 border border-red-200 p-4"
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={voiceSession.segmentIndex <= 0}
+                      onClick={() => handleStepVoiceTeaching(-1)}
+                      aria-label="Previous step"
+                      className="min-h-[38px] inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
-                      <div className="flex items-start gap-2.5">
-                        {item.isOfflineError ? (
-                          <WifiOff className="w-5 h-5 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
-                        ) : (
-                          <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
-                        )}
-                        <p className="text-sm font-medium text-red-900">
-                          {item.errorMessage}
-                        </p>
-                      </div>
+                      <SkipBack className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Prev</span>
+                    </button>
 
+                    {voiceSession.status === 'playing' ? (
                       <button
                         type="button"
-                        onClick={() => handleRetrySingleQuestion(item.id)}
-                        className="min-h-[40px] px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        onClick={handlePauseVoiceTeaching}
+                        aria-label="Pause voice teaching"
+                        className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
-                        Retry this question
+                        <Pause className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Pause</span>
                       </button>
-                    </div>
-                  )}
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleResumeVoiceTeaching}
+                        aria-label="Resume voice teaching"
+                        className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Resume</span>
+                      </button>
+                    )}
 
-                  {/* Solved Content */}
-                  {item.status === 'done' && item.solution && (
-                    <>
-                      {!item.solution.isMathsProblem ? (
-                        <div className="flex items-start gap-2.5 text-slate-700">
-                          <AlertCircle className="w-5 h-5 text-teal-600 shrink-0 mt-0.5" aria-hidden="true" />
-                          <p className="text-base font-medium text-slate-900">
-                            I can only help with maths problems.
+                    <button
+                      type="button"
+                      disabled={
+                        voiceSession.segmentIndex >= voiceSession.segments.length - 1
+                      }
+                      onClick={() => handleStepVoiceTeaching(1)}
+                      aria-label="Next step"
+                      className="min-h-[38px] inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <span>Next</span>
+                      <SkipForward className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={stopVoiceTeaching}
+                      aria-label="Stop voice teaching"
+                      className="min-h-[38px] inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-red-50 hover:text-red-700 hover:border-red-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Square className="w-3 h-3" aria-hidden="true" />
+                      <span>Stop</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-medium text-slate-500 mr-1">Speed:</span>
+                    {VOICE_SPEED_OPTIONS.map((rate) => (
+                      <button
+                        key={rate}
+                        type="button"
+                        onClick={() => handleChangeSpeechRate(rate)}
+                        className={`px-2.5 py-1 text-xs font-mono-nums font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          speechRate === rate
+                            ? 'bg-teal-600 text-white'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                        }`}
+                      >
+                        {rate}x
+                      </button>
+                    ))}
+                  </div>
+
+                  {voiceSession.fallbackNotice && (
+                    <p className="text-xs text-amber-800">
+                      Urdu voice is not available on this device. Reading in English voice instead.
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Each Question Solution Card */}
+            <div className="space-y-5">
+              {solveStates.map((item) => {
+                const isUrduSolution =
+                  item.solution?.language === 'ur' ||
+                  Boolean(
+                    item.solution?.steps.some(
+                      (s) =>
+                        containsUrduText(s.title) || containsUrduText(s.explanation),
+                    ),
+                  );
+                const isVoiceActiveForCard = voiceSession?.questionId === item.id;
+                const needsResolveInSelectedLanguage =
+                  item.status === 'done' &&
+                  item.solution?.isMathsProblem &&
+                  item.solution.language !== language &&
+                  !solvingProgress;
+
+                return (
+                  <article
+                    key={item.id}
+                    className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-5"
+                  >
+                    {/* Question Header */}
+                    <div className="pb-3 border-b border-slate-100 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono-nums text-xs font-semibold text-teal-700">
+                          Question {item.number}
+                        </span>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {item.status === 'solving' && (
+                            <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
+                              <Loader2
+                                className="w-3.5 h-3.5 animate-spin text-teal-600"
+                                aria-hidden="true"
+                              />
+                              <span>Preparing your solution...</span>
+                            </span>
+                          )}
+                          {item.status === 'pending' && (
+                            <span className="text-xs text-slate-400">Waiting...</span>
+                          )}
+
+                          {needsResolveInSelectedLanguage && (
+                            <button
+                              type="button"
+                              onClick={() => handleRetrySingleQuestion(item.id, language)}
+                              className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>
+                                Re-solve in {language === 'ur' ? 'Urdu' : 'English'}
+                              </span>
+                            </button>
+                          )}
+
+                          {isSpeechSynthesisSupported() &&
+                            item.status === 'done' &&
+                            item.solution?.isMathsProblem &&
+                            !item.solution.missingDiagramNote &&
+                            item.solution.steps.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isVoiceActiveForCard) {
+                                    stopVoiceTeaching();
+                                  } else if (item.solution) {
+                                    handleStartVoiceTeaching(
+                                      item.id,
+                                      item.solution.number || item.number,
+                                      item.solution,
+                                    );
+                                  }
+                                }}
+                                className={`min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                  isVoiceActiveForCard
+                                    ? 'bg-teal-600 text-white hover:bg-teal-700'
+                                    : 'bg-slate-100 text-slate-700 hover:bg-teal-50 hover:text-teal-800'
+                                }`}
+                              >
+                                <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>{isVoiceActiveForCard ? 'Stop Voice' : 'Listen'}</span>
+                              </button>
+                            )}
+                        </div>
+                      </div>
+                      <p
+                        dir="ltr"
+                        className="ltr-isolate text-base sm:text-lg font-medium text-slate-900 leading-relaxed"
+                      >
+                        <MathText text={item.questionText} dir="ltr" />
+                      </p>
+                    </div>
+
+                    {/* Error on this question only */}
+                    {item.status === 'error' && (
+                      <div
+                        role="alert"
+                        className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 rounded-xl bg-red-50 border border-red-200 p-4"
+                      >
+                        <div className="flex items-start gap-2.5">
+                          {item.isOfflineError ? (
+                            <WifiOff
+                              className="w-5 h-5 text-red-600 shrink-0 mt-0.5"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <AlertCircle
+                              className="w-5 h-5 text-red-600 shrink-0 mt-0.5"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <p className="text-sm font-medium text-red-900">
+                            {item.errorMessage}
                           </p>
                         </div>
-                      ) : item.solution.missingDiagramNote ? (
-                        <div className="space-y-3">
-                          {item.solution.methodUsed && (
-                            <p className="text-sm text-teal-800 font-medium">
-                              Method used: {item.solution.methodUsed}
-                            </p>
-                          )}
-                          <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 flex items-start gap-2.5 text-sm sm:text-base text-amber-950">
-                            <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
-                            <p className="leading-relaxed">{item.solution.missingDiagramNote}</p>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="space-y-5">
-                          {item.solution.methodUsed && (
-                            <p className="text-sm text-teal-800 font-medium">
-                              Method used: {item.solution.methodUsed}
-                            </p>
-                          )}
 
-                          <ol className="divide-y divide-slate-100">
-                            {item.solution.steps.map((step, sIdx) => (
-                              <li key={sIdx} className="py-4 first:pt-0 last:pb-0 space-y-2">
-                                <div className="flex items-baseline gap-2">
-                                  <span className="font-mono-nums text-xs font-semibold text-teal-700 shrink-0">
-                                    Step {sIdx + 1}
-                                  </span>
-                                  <span className="text-slate-300" aria-hidden="true">
-                                    ·
-                                  </span>
-                                  <h3 className="font-display font-semibold text-base text-slate-900">
-                                    <MathText text={step.title} />
-                                  </h3>
-                                </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRetrySingleQuestion(item.id, language)}
+                          className="min-h-[40px] px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Retry this question
+                        </button>
+                      </div>
+                    )}
 
-                                {step.explanation && (
-                                  <p className="text-slate-700 text-base leading-relaxed">
-                                    <MathText text={step.explanation} />
-                                  </p>
-                                )}
-
-                                {step.working && (
-                                  <div className="rounded-xl bg-slate-50 px-4 py-3 border border-slate-200/70">
-                                    <MathBlock working={step.working} />
-                                  </div>
-                                )}
-                              </li>
-                            ))}
-                          </ol>
-
-                          <div className="rounded-xl bg-teal-50/80 border border-teal-200 p-4 sm:p-5 space-y-1.5">
-                            <p className="font-display font-semibold text-sm text-teal-800">
-                              Final Answer
-                            </p>
-                            <MathBlock
-                              working={item.solution.finalAnswer}
-                              className="text-lg sm:text-xl font-semibold text-teal-950"
+                    {/* Solved Content */}
+                    {item.status === 'done' && item.solution && (
+                      <>
+                        {!item.solution.isMathsProblem ? (
+                          <div className="flex items-start gap-2.5 text-slate-700">
+                            <AlertCircle
+                              className="w-5 h-5 text-teal-600 shrink-0 mt-0.5"
+                              aria-hidden="true"
                             />
+                            <p className="text-base font-medium text-slate-900">
+                              I can only help with maths problems.
+                            </p>
                           </div>
-                        </div>
-                      )}
-                    </>
-                  )}
-                </article>
-              ))}
+                        ) : item.solution.missingDiagramNote ? (
+                          <div className="space-y-3">
+                            {item.solution.methodUsed && (
+                              <p className="text-sm text-teal-800 font-medium">
+                                Method used: {item.solution.methodUsed}
+                              </p>
+                            )}
+                            <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 flex items-start gap-2.5 text-sm sm:text-base text-amber-950">
+                              <AlertCircle
+                                className="w-5 h-5 text-amber-600 shrink-0 mt-0.5"
+                                aria-hidden="true"
+                              />
+                              <p className="leading-relaxed">
+                                {item.solution.missingDiagramNote}
+                              </p>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-5">
+                            {item.solution.methodUsed && (
+                              <p className="text-sm text-teal-800 font-medium">
+                                Method used: {item.solution.methodUsed}
+                              </p>
+                            )}
+
+                            <ol className="divide-y divide-slate-100">
+                              {item.solution.steps.map((step, sIdx) => {
+                                const isStepSpeaking =
+                                  isVoiceActiveForCard && voiceSession?.stepIndex === sIdx;
+                                const stepTitleIsUrdu =
+                                  isUrduSolution && containsUrduText(step.title);
+                                const stepExpIsUrdu =
+                                  isUrduSolution && containsUrduText(step.explanation);
+
+                                return (
+                                  <li
+                                    key={sIdx}
+                                    className={`py-4 first:pt-0 last:pb-0 space-y-2 transition-colors ${
+                                      isStepSpeaking
+                                        ? 'bg-teal-50/70 ring-2 ring-teal-500/80 rounded-xl px-3.5 py-3.5 my-1'
+                                        : ''
+                                    }`}
+                                  >
+                                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                                      <div className="flex items-baseline gap-2 min-w-0 flex-1">
+                                        <span className="font-mono-nums text-xs font-semibold text-teal-700 shrink-0">
+                                          Step {sIdx + 1}
+                                        </span>
+                                        <span className="text-slate-300" aria-hidden="true">
+                                          ·
+                                        </span>
+                                        {stepTitleIsUrdu ? (
+                                          <h3
+                                            dir="rtl"
+                                            className="font-urdu bidi-plaintext text-right font-semibold text-slate-900 flex-1 min-w-0"
+                                          >
+                                            <MathText text={step.title} dir="rtl" />
+                                          </h3>
+                                        ) : (
+                                          <h3 className="font-display font-semibold text-base text-slate-900">
+                                            <MathText text={step.title} />
+                                          </h3>
+                                        )}
+                                      </div>
+
+                                      {isStepSpeaking && (
+                                        <span className="text-xs font-semibold text-teal-700 whitespace-nowrap shrink-0">
+                                          Speaking
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    {step.explanation &&
+                                      (stepExpIsUrdu ? (
+                                        <p
+                                          dir="rtl"
+                                          className="font-urdu bidi-plaintext text-right text-slate-800"
+                                        >
+                                          <MathText text={step.explanation} dir="rtl" />
+                                        </p>
+                                      ) : (
+                                        <p className="text-slate-700 text-base leading-relaxed">
+                                          <MathText text={step.explanation} />
+                                        </p>
+                                      ))}
+
+                                    {step.working && (
+                                      <div
+                                        dir="ltr"
+                                        className="ltr-isolate rounded-xl bg-slate-50 px-4 py-3 border border-slate-200/70"
+                                      >
+                                        <MathBlock working={step.working} />
+                                      </div>
+                                    )}
+                                  </li>
+                                );
+                              })}
+                            </ol>
+
+                            <div
+                              dir="ltr"
+                              className={`ltr-isolate rounded-xl bg-teal-50/80 border border-teal-200 p-4 sm:p-5 space-y-1.5 transition-colors ${
+                                isVoiceActiveForCard &&
+                                voiceSession?.stepIndex === item.solution.steps.length
+                                  ? 'ring-2 ring-teal-500'
+                                  : ''
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="font-display font-semibold text-sm text-teal-800">
+                                  Final Answer
+                                </p>
+                                {isVoiceActiveForCard &&
+                                  voiceSession?.stepIndex ===
+                                    item.solution.steps.length && (
+                                    <span className="text-xs font-semibold text-teal-700">
+                                      Speaking
+                                    </span>
+                                  )}
+                              </div>
+                              <MathBlock
+                                working={item.solution.finalAnswer}
+                                className="text-lg sm:text-xl font-semibold text-teal-950"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </article>
+                );
+              })}
             </div>
 
             {/* Copy + Download Word Actions */}

@@ -10,14 +10,64 @@ import {
 import type { SolveQuestionResponse } from './api';
 
 const FONT_FAMILY = 'Calibri';
+const URDU_FONT_FAMILY = 'Noto Naskh Arabic';
 const BODY_SIZE_HALF_PT = 24; // 12 pt
+const URDU_BODY_SIZE_HALF_PT = 26; // 13 pt for clear Urdu legibility
 const HEADING_SIZE_HALF_PT = 28; // 14 pt
 const TITLE_SIZE_HALF_PT = 40; // 20 pt
+
+const URDU_CHAR_REGEX = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
 
 export interface ExportQuestionItem {
   number: string;
   questionText: string;
   solution: SolveQuestionResponse;
+}
+
+function containsUrduScript(text: string): boolean {
+  return URDU_CHAR_REGEX.test(text);
+}
+
+function buildMixedBidiRuns(
+  text: string,
+  options: { bold?: boolean; color: string; size?: number },
+): TextRun[] {
+  const size = options.size ?? URDU_BODY_SIZE_HALF_PT;
+  const runs: TextRun[] = [];
+  // Split into runs of Urdu-script characters/punctuation vs Latin/digits/math symbols
+  const tokenPattern =
+    /([\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF\u200C\u200D،۔؟؛\s]+)|([^\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]+)/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenPattern.exec(text)) !== null) {
+    const chunk = match[0];
+    if (!chunk) continue;
+    const isUrduChunk = URDU_CHAR_REGEX.test(chunk);
+
+    runs.push(
+      new TextRun({
+        text: chunk,
+        bold: options.bold,
+        font: URDU_FONT_FAMILY,
+        size,
+        color: options.color,
+        rightToLeft: isUrduChunk,
+      }),
+    );
+  }
+
+  return runs.length > 0
+    ? runs
+    : [
+        new TextRun({
+          text,
+          bold: options.bold,
+          font: URDU_FONT_FAMILY,
+          size,
+          color: options.color,
+          rightToLeft: true,
+        }),
+      ];
 }
 
 function getTodayIsoDate(): string {
@@ -50,6 +100,11 @@ export async function downloadSolutionsAsWord(params: {
 
   params.items.forEach((item, qIdx) => {
     const { solution } = item;
+    const isUrduSolution =
+      solution.language === 'ur' ||
+      solution.steps.some(
+        (s) => containsUrduScript(s.title) || containsUrduScript(s.explanation),
+      );
 
     questionBlocks.push(
       new Paragraph({
@@ -112,35 +167,78 @@ export async function downloadSolutionsAsWord(params: {
     }
 
     solution.steps.forEach((step, sIdx) => {
-      questionBlocks.push(
-        new Paragraph({
-          spacing: { before: 120, after: 40 },
-          children: [
-            new TextRun({
-              text: `Step ${sIdx + 1}: ${step.title}`,
-              bold: true,
-              font: FONT_FAMILY,
-              size: BODY_SIZE_HALF_PT,
-              color: '0F172A',
-            }),
-          ],
-        }),
-      );
+      const titleIsUrdu = isUrduSolution && containsUrduScript(step.title);
 
-      if (step.explanation) {
+      if (titleIsUrdu) {
         questionBlocks.push(
           new Paragraph({
-            spacing: { after: step.working ? 40 : 100 },
+            bidirectional: true,
+            alignment: AlignmentType.RIGHT,
+            spacing: { before: 120, after: 40 },
             children: [
               new TextRun({
-                text: step.explanation,
-                font: FONT_FAMILY,
-                size: BODY_SIZE_HALF_PT,
-                color: '334155',
+                text: `Step ${sIdx + 1}: `,
+                bold: true,
+                font: URDU_FONT_FAMILY,
+                size: URDU_BODY_SIZE_HALF_PT,
+                color: '0F766E',
+                rightToLeft: false,
+              }),
+              ...buildMixedBidiRuns(step.title, {
+                bold: true,
+                color: '0F172A',
+                size: URDU_BODY_SIZE_HALF_PT,
               }),
             ],
           }),
         );
+      } else {
+        questionBlocks.push(
+          new Paragraph({
+            spacing: { before: 120, after: 40 },
+            children: [
+              new TextRun({
+                text: `Step ${sIdx + 1}: ${step.title}`,
+                bold: true,
+                font: FONT_FAMILY,
+                size: BODY_SIZE_HALF_PT,
+                color: '0F172A',
+              }),
+            ],
+          }),
+        );
+      }
+
+      if (step.explanation) {
+        const explanationIsUrdu = isUrduSolution && containsUrduScript(step.explanation);
+
+        if (explanationIsUrdu) {
+          questionBlocks.push(
+            new Paragraph({
+              bidirectional: true,
+              alignment: AlignmentType.RIGHT,
+              spacing: { after: step.working ? 40 : 100 },
+              children: buildMixedBidiRuns(step.explanation, {
+                color: '334155',
+                size: URDU_BODY_SIZE_HALF_PT,
+              }),
+            }),
+          );
+        } else {
+          questionBlocks.push(
+            new Paragraph({
+              spacing: { after: step.working ? 40 : 100 },
+              children: [
+                new TextRun({
+                  text: step.explanation,
+                  font: FONT_FAMILY,
+                  size: BODY_SIZE_HALF_PT,
+                  color: '334155',
+                }),
+              ],
+            }),
+          );
+        }
       }
 
       if (step.working) {
@@ -148,6 +246,7 @@ export async function downloadSolutionsAsWord(params: {
         lines.forEach((line, lineIdx) => {
           questionBlocks.push(
             new Paragraph({
+              alignment: AlignmentType.LEFT,
               indent: { left: 360 },
               spacing: { after: lineIdx === lines.length - 1 ? 100 : 40 },
               children: [
@@ -156,6 +255,7 @@ export async function downloadSolutionsAsWord(params: {
                   font: FONT_FAMILY,
                   size: BODY_SIZE_HALF_PT,
                   color: '0F172A',
+                  rightToLeft: false,
                 }),
               ],
             }),
@@ -167,6 +267,7 @@ export async function downloadSolutionsAsWord(params: {
     if (solution.finalAnswer) {
       questionBlocks.push(
         new Paragraph({
+          alignment: AlignmentType.LEFT,
           spacing: { before: 160, after: 140 },
           shading: {
             type: ShadingType.CLEAR,
@@ -186,6 +287,7 @@ export async function downloadSolutionsAsWord(params: {
               font: FONT_FAMILY,
               size: BODY_SIZE_HALF_PT,
               color: '0F172A',
+              rightToLeft: false,
             }),
           ],
         }),
